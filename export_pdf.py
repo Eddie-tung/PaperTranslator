@@ -345,8 +345,205 @@ def _overlap_ratio(inner: pymupdf.Rect, outer: pymupdf.Rect) -> float:
     return (inner & outer).get_area() / a if a > 0 else 0.0
 
 
+# ---------------------------------------------------------------- reflow: paragraphs move, anchors stay
+# Chinese runs shorter or longer than the English it replaces. Instead of leaving the rest of the English
+# rectangle blank (or shrinking the font until it fits), the paragraphs between two fixed things — figures,
+# tables, captions, headings, footnotes — are laid out one after the other with the paper's own paragraph
+# gaps; what is left over stays at the bottom of that stretch. Display equations and text kept in English
+# move along with the paragraphs (copied as vector clips of the original page).
+ANCHOR_KINDS = ("figure", "table", "caption", "heading", "title", "author", "footnote")
+MIN_GAP_RATIO = 0.4  # a stretch that does not fit first squeezes its gaps down to 40 % ...
+MIN_FONT_SCALE = 0.6  # ... then shrinks all its paragraphs by one common factor
+PARA_GAP = 0.5  # smallest gap between two translated paragraphs (font sizes) when there is room
+
+
+class _Probe:
+    """Lays a paragraph out on a scratch page to learn its height before it is placed for real."""
+
+    BIG = 3000.0
+
+    def __init__(self, font_face: str, archive, page_w: float):
+        self.font_face, self.archive, self.page_w = font_face, archive, page_w
+        self.cache: dict = {}
+        # the story's filled height ends below the glyphs of the last line (descender + leading):
+        # measured once in font sizes, so the visual bottom can be had from the cheap layout pass
+        probe = pymupdf.open()
+        page = probe.new_page(width=400, height=400)
+        page.insert_htmlbox(pymupdf.Rect(0, 0, 300, 380), "<p>中文中文<br/>中文</p>",
+                            css=_box_css(font_face, 20, False), archive=archive, scale_low=1)
+        glyphs = max((b["bbox"][3] for b in page.get_text("dict")["blocks"]), default=0.0)
+        filled = self._filled("<p>中文中文<br/>中文</p>", 300, 20)
+        self.tail = (filled - glyphs) / 20 if glyphs else 0.45
+
+    def _filled(self, html_text: str, width: float, size: float) -> float:
+        # the same CSS and flags insert_htmlbox uses, so the height matches what it will need
+        story = pymupdf.Story(html=html_text, user_css="body {margin:1px;}" + _box_css(self.font_face, size, False),
+                              archive=self.archive)
+        _, filled = story.place(pymupdf.Rect(0, 0, width, self.BIG), pymupdf.mupdf.FZ_PLACE_STORY_FLAG_NO_OVERFLOW)
+        return pymupdf.Rect(filled).y1
+
+    def height(self, text: str, block: dict, width: float, size: float, orig: float) -> tuple[float, float]:
+        """(box height the htmlbox needs, visual bottom of the text below the box top)."""
+        key = (text, block.get("id"), round(width, 1), round(size, 2))
+        if key not in self.cache:
+            markup = _rich(text, block, size / max(orig, 1), width - 2)
+            need = self._filled(f"<p>{markup}</p>", width, size)
+            self.cache[key] = (need, max(0.0, need - self.tail * size))
+        return self.cache[key]
+
+
+def _drawn(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Rectangles of the page's vector drawings (lines included), without full-page backgrounds."""
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+    pa = page.rect.get_area()
+    return [pymupdf.Rect(d["rect"]) for d in drawings if pymupdf.Rect(d["rect"]).get_area() < pa * 0.5]
+
+
+def _inside(r: pymupdf.Rect, o: pymupdf.Rect) -> bool:  # also for zero-height rects (rules)
+    return o.x0 <= r.x0 and r.x1 <= o.x1 and o.y0 <= r.y0 and r.y1 <= o.y1
+
+
+def _x_overlap(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+    return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+
+
+def _same_column(a: pymupdf.Rect, b: pymupdf.Rect) -> bool:
+    return _x_overlap(a, b) >= 0.5 * min(a.width, b.width)
+
+
+def _segments(items: list[dict], anchors: dict[int, list[pymupdf.Rect]]) -> list[list[dict]]:
+    """Runs of consecutive flowing items (reading order) in one column with no anchor between them."""
+    segs: list[list[dict]] = []
+    for it in items:
+        prev = segs[-1][-1] if segs else None
+        if prev is not None and prev["pno"] == it["pno"] and _same_column(prev["rect"], it["rect"]) \
+                and prev["rect"].y1 <= it["rect"].y0 + 2:
+            between = any(_x_overlap(a, it["rect"]) > 0.3 * min(it["rect"].width, max(a.width, 1))
+                          and a.y0 >= prev["rect"].y1 - 2 and a.y1 <= it["rect"].y0 + 2
+                          for a in anchors.get(it["pno"], []))
+            if not between:
+                segs[-1].append(it)
+                continue
+        segs.append([it])
+    return segs
+
+
+def _limit(seg: list[dict], segs: list[list[dict]], anchors: dict[int, list[pymupdf.Rect]]) -> float:
+    """Lowest y the stretch may reach: the next fixed thing below it in its column (an anchor or the
+    first item of the next stretch, which stays put), else where its English ended."""
+    last, pno = seg[-1]["rect"], seg[-1]["pno"]
+    col = pymupdf.Rect(min(i["rect"].x0 for i in seg), 0, max(i["rect"].x1 for i in seg), 0)
+    below = [a.y0 for a in anchors.get(pno, []) if _x_overlap(a, col) > 0.3 * min(col.width, max(a.width, 1))
+             and a.y0 >= last.y1 - 2]
+    below += [s[0]["rect"].y0 for s in segs if s is not seg and s[0]["pno"] == pno
+              and _same_column(s[0]["rect"], col) and s[0]["rect"].y0 >= last.y1 - 2]
+    if not below:
+        return last.y1
+    y = min(below)
+    body = next((it["size"] for it in seg if it["type"] == "text"), 9.0)
+    g = max(0.0, y - last.y1)  # the gap above that thing may shrink like the others, not vanish
+    return y - max(g * MIN_GAP_RATIO, min(g, 0.3 * body))
+
+
+def _layout(seg: list[dict], limit: float, probe: _Probe, scale: float = 1.0) -> tuple[float, list[float]]:
+    """Heights at a font scale and the overflow (> 0: does not fit) with the original gaps."""
+    heights = []
+    for it in seg:
+        if it["type"] == "text" and not it["text"]:
+            it["need"], it["s"], it["off"] = 0.0, it["size"] * scale, 0.0
+            heights.append(0.0)
+        elif it["type"] == "text":
+            s = it["size"] * scale
+            need, bottom = probe.height(it["text"], it["block"], it["rect"].width, s, it["orig"])
+            # box top relative to the English top: the first Chinese baseline sits on the English one
+            it["need"], it["s"], it["off"] = need, s, it["base_off"] - it["rise"] * s
+            heights.append(it["off"] + bottom)  # visual bottom, measured from the English top
+        else:
+            heights.append(it["rect"].height)
+    gaps = [max(0.0, b["rect"].y0 - a["rect"].y1) for a, b in zip(seg, seg[1:])]
+    used = sum(heights) + sum(gaps)
+    return seg[0]["rect"].y0 + used - limit, heights
+
+
+def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
+    """Final y of every item of the stretch (it["y"], English-top equivalent) and the font scale used."""
+    over, heights = _layout(seg, limit, probe)
+    gaps = [max(0.0, b["rect"].y0 - a["rect"].y1) for a, b in zip(seg, seg[1:])]
+    body = next((it["size"] for it in seg if it["type"] == "text"), 9.0)
+    floors = [max(g * MIN_GAP_RATIO, min(g, 0.3 * body)) for g in gaps]
+    # papers that mark a new paragraph by indenting have ~no gap; the Chinese has no indent, so two
+    # paragraphs would run together: give them a small gap when the stretch has the room
+    want = [max(g, PARA_GAP * body) if a["type"] == b["type"] == "text" and a["block"] is not b["block"] else g
+            for g, a, b in zip(gaps, seg, seg[1:])]
+    extra = sum(w - g for w, g in zip(want, gaps))
+    if extra and over + extra <= 0.5:
+        over, gaps = over + extra, want
+    scale = 1.0
+    if over > 0.5:
+        squeeze = sum(g - f for g, f in zip(gaps, floors))
+        if over <= squeeze:
+            k = over / squeeze
+            gaps = [g - k * (g - f) for g, f in zip(gaps, floors)]
+        else:
+            saved = squeeze
+            gaps = floors
+            lo, hi = MIN_FONT_SCALE, 1.0
+            for _ in range(6):  # largest common scale that fits with the squeezed gaps
+                mid = (lo + hi) / 2
+                o, _ = _layout(seg, limit, probe, mid)
+                lo, hi = (mid, hi) if o - saved <= 0.5 else (lo, mid)
+            scale = lo
+            _, heights = _layout(seg, limit, probe, scale)
+    y = seg[0]["rect"].y0
+    for i, it in enumerate(seg):
+        it["y"] = y
+        y += heights[i] + (gaps[i] if i < len(gaps) else 0)
+    return {"scale": scale, "spare": limit - y}
+
+
+def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Probe,
+            paragraphs: list[list[dict]]) -> list[list[dict]]:
+    """Place all flowing items; a paragraph broken over columns / pages is re-split (up to twice) so
+    the earlier column ends full instead of half empty or overfull. Returns the stretches."""
+    for attempt in range(3):
+        # a piece emptied by the re-split takes no room (its column starts with what came after it)
+        segs = _segments([it for it in flow if it["type"] == "rigid" or it["text"]], anchors)
+        stats = [_place(seg, _limit(seg, segs, anchors), probe) for seg in segs]
+        if attempt == 2:
+            break
+        seg_of = {id(it): (seg, st) for seg, st in zip(segs, stats) for it in seg}
+        changed = False
+        for pieces in paragraphs:
+            if len(pieces) < 2:
+                continue
+            weights = [float(len(p["text"])) for p in pieces]
+            for k, p in enumerate(pieces[:-1]):
+                seg, st = seg_of.get(id(p), (None, None))
+                if seg and seg[-1] is p and st["scale"] == 1.0 and p["need"] > 0 and abs(st["spare"]) > p["s"] * 1.5:
+                    # spare (or missing) height at the bottom of this column -> characters moved over
+                    move = st["spare"] * len(p["text"]) / p["need"]
+                    move = max(-weights[k] + 1, min(move, weights[k + 1]))
+                    weights[k] += move
+                    weights[k + 1] -= move
+            if any(abs(w - len(p["text"])) >= 1 for w, p in zip(weights, pieces)):
+                if weights[-1] < 1:  # everything fits before the break: the paragraph ends there
+                    new = split_text(pieces[0]["full"], [round(w) for w in weights[:-1]], pieces[0]["groups"]) + [""]
+                else:
+                    new = split_text(pieces[0]["full"], [max(1, round(w)) for w in weights], pieces[0]["groups"])
+                if new[0] and new != [p["text"] for p in pieces]:
+                    for p, t in zip(pieces, new):
+                        p["text"] = t
+                    changed = True
+        if not changed:
+            break
+    return segs
+
+
 def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto-sans", *,
-                     assets_dir: str | Path | None = None) -> pymupdf.Document:
+                     assets_dir: str | Path | None = None, reflow: bool = False) -> pymupdf.Document:
     doc = pymupdf.open(pdf_path)
     font_archive, font_face = _font_css(font)
     doc_dir = Path(assets_dir) if assets_dir is not None else Path(pdf_path).parent
@@ -373,16 +570,34 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
     equations = _equation_regions(blocks)
     redact: dict[int, list[pymupdf.Rect]] = {}
     writes: dict[int, list[dict]] = {}  # page -> {box, text, size, bold, align, level}
+    flow: list[dict] = []  # reflow: paragraphs / equations / English-kept text, in reading order
+    anchors: dict[int, list[pymupdf.Rect]] = {}  # reflow: what stays where it is
+    paragraphs: list[list[dict]] = []  # reflow: the pieces of each translated paragraph
     for b in blocks:
         tr, parts = b.get("tr"), b.get("parts")
-        if not tr or not parts or _keep_original(b["text"], tr):
+        # keep the original when redaction would erase a separate equation, and when a cached formula
+        # image is unavailable
+        usable = bool(tr and parts) and not _keep_original(b["text"], tr) and not _overlaps_equation(parts, equations)
+        if usable:
+            math = b.get("math") or {}
+            usable = all(t in math and (doc_dir / math[t][0]).is_file() for t in TOKEN_RE.findall(tr))
+        if reflow:
+            if b["kind"] == "equation" and b.get("box"):
+                pno, *coords = b["box"]
+                core = pymupdf.Rect(coords) + (2, 2, -2, -2)  # inside the parser's crop padding
+                if not core.is_empty:
+                    flow.append(dict(type="rigid", pno=pno, rect=core))
+                continue
+            if b["kind"] in ANCHOR_KINDS or b.get("img"):
+                if b.get("box"):
+                    anchors.setdefault(b["box"][0], []).append(pymupdf.Rect(b["box"][1:]))
+                for p in parts or []:
+                    anchors.setdefault(p[0], []).append(pymupdf.Rect(p[1:5]))
+            elif not usable:  # a paragraph left in English moves with the others, as it is
+                for p in parts or []:
+                    flow.append(dict(type="rigid", pno=p[0], rect=pymupdf.Rect(p[1:5])))
+        if not usable:
             continue
-        if _overlaps_equation(parts, equations):
-            continue  # keep the original when redaction would erase a separate equation
-        math = b.get("math") or {}
-        tokens = TOKEN_RE.findall(tr)
-        if any(t not in math or not (doc_dir / math[t][0]).is_file() for t in tokens):
-            continue  # preserve the original paragraph if a cached formula image is unavailable
         groups = {k: f for k, f in (b.get("math_groups") or {}).items() if (doc_dir / f[0]).is_file()}
         block = {**b, "math_groups": groups} if b.get("math_groups") else b
         for p in parts:
@@ -411,6 +626,17 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
                 rect=rect, x0=left if centered else rect.x0, x1=right, text=tr, block=block, bold=True,
                 align="center" if centered else "left", level=0 if b["kind"] == "title" else heading_level(b["text"]),
                 orig=orig, base=base(pno, pymupdf.Rect(parts[0][1:5]), orig)))
+            continue
+        if reflow and b["kind"] == "paragraph":
+            pieces = []
+            for part, piece in zip(parts, split_text(tr, [p[5] for p in parts], groups)):
+                pno, x0, y0, x1, y1, _, size = part
+                rect = pymupdf.Rect(x0, y0, x1, y1)
+                pieces.append(dict(type="text", pno=pno, rect=rect, text=piece, full=tr, groups=groups,
+                                   block=block, size=size * 0.95, orig=size, rise=rise,
+                                   base_off=base(pno, rect, size) - y0))
+            flow += pieces
+            paragraphs.append(pieces)
             continue
         for part, piece in zip(parts, split_text(tr, [p[5] for p in parts], groups)):
             pno, x0, y0, x1, y1, _, size = part
@@ -445,13 +671,45 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         top = w["base"] - rise * s
         w["box"] = _one_line_box(w["x0"], top, w["x1"], s, w["rect"].y1 - top)
 
-    for pno in sorted(set(redact) | set(writes)):
+    moves: dict[int, list[tuple[pymupdf.Rect, float]]] = {}  # reflow: (original rect, shift down)
+    if reflow and flow:
+        # rules and boxes drawn on the page (the footnote separator, a framed note) stay put too, unless
+        # they belong to something that moves (fraction bars) or to a paragraph being rewritten
+        for pno in {it["pno"] for it in flow}:
+            own = [it["rect"] + (-1.5, -1.5, 1.5, 1.5) for it in flow if it["pno"] == pno]
+            fixed = anchors.get(pno, [])
+            for r in _drawn(doc[pno]):
+                if not any(_inside(r, o) for o in own) and not any(_inside(r, a) for a in fixed):
+                    anchors.setdefault(pno, []).append(r)
+        _reflow(flow, anchors, _Probe(font_face, archive, doc[0].rect.width), paragraphs)
+        for it in flow:
+            r = it["rect"]
+            if it["type"] == "rigid":
+                if abs(it["y"] - r.y0) > 0.3:
+                    moves.setdefault(it["pno"], []).append((r, it["y"] - r.y0))
+            elif it["text"]:
+                top = it["y"] + it["off"]
+                writes.setdefault(it["pno"], []).append(dict(
+                    box=pymupdf.Rect(r.x0, top, r.x1, top + it["need"] + 2), text=it["text"], block=it["block"],
+                    size=it["s"], orig=it["orig"], bold=False))
+    source = pymupdf.open(pdf_path) if moves else None  # untouched copy to take moved clips from
+
+    for pno in sorted(set(redact) | set(writes) | set(moves)):
         page = doc[pno]
-        fills = _fills(page) if redact.get(pno) else []
+        fills = _fills(page) if redact.get(pno) or moves.get(pno) else []
+        if moves.get(pno):
+            # equations / English-kept text that moved: erase them with their own lines (fraction bars),
+            # but only lines lying wholly inside, then draw the original clip at the new place (below)
+            for rect, _ in moves[pno]:
+                page.add_redact_annot(rect + (-0.5, -0.5, 0.5, 0.5), fill=_background(fills, rect))
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                                  graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED)
         for rect in redact.get(pno, []):
             page.add_redact_annot(rect + (-0.5, -0.5, 0.5, 0.5), fill=_background(fills, rect))
         page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE,
                               graphics=pymupdf.PDF_REDACT_LINE_ART_NONE)
+        for rect, dy in moves.get(pno, []):
+            page.show_pdf_page(rect + (0, dy, 0, dy), source, pno, clip=rect)
         for w in writes.get(pno, []):
             # scale_low=0 still lets a long paragraph (or a heading wider than its column) shrink to fit
             scale = w["size"] / w.get("orig", w["size"] / 0.95)
