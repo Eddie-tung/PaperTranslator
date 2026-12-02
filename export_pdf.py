@@ -255,6 +255,46 @@ def _one_line_box(x0: float, y0: float, x1: float, size: float, height: float = 
     return pymupdf.Rect(x0, y0, max(x1, x0 + 40), y0 + max(height + size * 0.3, size * 2.3))
 
 
+def _baseline_ratio(font_face: str, archive) -> float:
+    """Where MuPDF puts the first baseline inside an htmlbox, in font sizes below the box top (~1.93 for
+    the CJK faces: their tall ascender + the line box). The English line's baseline is only ~0.8 em below
+    its top, so a box placed at the English y0 drops the Chinese about one line — onto rules and the
+    next line. Measured once per export so a different face / MuPDF version stays right."""
+    probe = pymupdf.open()
+    page = probe.new_page()
+    page.insert_htmlbox(pymupdf.Rect(50, 50, 500, 150), "<p>中文</p>", css=_box_css(font_face, 20, False),
+                        archive=archive, scale_low=0)
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            for s in line["spans"]:
+                return (s["origin"][1] - 50) / 20
+    return 1.93
+
+
+def _page_baselines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, float]]:
+    """(line box, baseline y) of every text line of the original page."""
+    out = []
+    for b in page.get_text("dict")["blocks"]:
+        for line in b.get("lines", []):
+            if line["spans"] and line["dir"][0] > 0.9:  # horizontal lines only
+                out.append((pymupdf.Rect(line["bbox"]), max(s["origin"][1] for s in line["spans"])))
+    return out
+
+
+def _baseline_of(lines: list[tuple[pymupdf.Rect, float]], rect: pymupdf.Rect, size: float) -> float:
+    """Baseline of the first text line inside `rect` (a part can hold several lines; the Chinese starts
+    where its first line did)."""
+    best = None
+    for r, y in lines:
+        if r.x1 < rect.x0 or r.x0 > rect.x1 or not rect.y0 - 1 <= y <= rect.y1 + 1:
+            continue
+        if min(r.y1, rect.y1) - max(r.y0, rect.y0) >= 0.5 * r.height and (best is None or y < best):
+            best = y
+    if best is None:  # typical ascent when the line can't be found
+        return min(rect.y1 - 0.22 * size, rect.y0 + 0.8 * size)
+    return best
+
+
 def _equation_regions(blocks: list[dict]) -> dict[int, list[pymupdf.Rect]]:
     regions: dict[int, list[pymupdf.Rect]] = {}
     for b in blocks:
@@ -322,6 +362,13 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
                 spans.setdefault(p[0], []).append((p[1], p[3]))
                 body_sizes.append(p[6])
     body = sorted(body_sizes)[len(body_sizes) // 2] if body_sizes else 10.0
+    rise = _baseline_ratio(font_face, archive)
+    baselines: dict[int, list] = {}
+
+    def base(pno: int, rect: pymupdf.Rect, size: float) -> float:
+        if pno not in baselines:
+            baselines[pno] = _page_baselines(doc[pno])
+        return _baseline_of(baselines[pno], rect, size)
 
     equations = _equation_regions(blocks)
     redact: dict[int, list[pymupdf.Rect]] = {}
@@ -340,26 +387,38 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         block = {**b, "math_groups": groups} if b.get("math_groups") else b
         for p in parts:
             redact.setdefault(p[0], []).append(pymupdf.Rect(p[1:5]))
-        if b["kind"] == "heading":
-            # the whole heading in one box on its first page, widened to its column, never split by lines
+        if b["kind"] in ("heading", "title"):
+            # the whole heading / title in one box on its first page, widened to its column (the title:
+            # to the page, symmetric about its centre), never split by lines; the Chinese is shorter, so a
+            # centred original stays centred instead of starting where the English line did
             pno = parts[0][0]
             rect = pymupdf.Rect(parts[0][1:5])
             for p in parts[1:]:
                 if p[0] == pno:
                     rect = rect | pymupdf.Rect(p[1:5])
-            left, right = _column(spans.get(pno, []), rect, doc[pno].rect.width)
-            centered = rect.x0 - left > 10 and abs((rect.x0 - left) - (right - rect.x1)) < 8
+            page_w = doc[pno].rect.width
+            if b["kind"] == "title":
+                margin = min([rect.x0] + [x for x, _ in spans.get(pno, [])] or [rect.x0])
+                left, right = margin, page_w - margin
+                centered = abs((rect.x0 + rect.x1) / 2 - page_w / 2) < 20
+                if not centered:
+                    left, right = rect.x0, max(rect.x1, page_w - margin)
+            else:
+                left, right = _column(spans.get(pno, []), rect, page_w)
+                centered = rect.x0 - left > 10 and abs((rect.x0 - left) - (right - rect.x1)) < 8
+            orig = max(p[6] for p in parts if p[0] == pno)
             writes.setdefault(pno, []).append(dict(
                 rect=rect, x0=left if centered else rect.x0, x1=right, text=tr, block=block, bold=True,
-                align="center" if centered else "left", level=heading_level(b["text"]),
-                orig=max(p[6] for p in parts)))
+                align="center" if centered else "left", level=0 if b["kind"] == "title" else heading_level(b["text"]),
+                orig=orig, base=base(pno, pymupdf.Rect(parts[0][1:5]), orig)))
             continue
-        bold = b["kind"] == "title"
         for part, piece in zip(parts, split_text(tr, [p[5] for p in parts], groups)):
             pno, x0, y0, x1, y1, _, size = part
             if piece:
+                s = size * 0.95
+                top = base(pno, pymupdf.Rect(x0, y0, x1, y1), size) - rise * s  # baseline on the English one
                 writes.setdefault(pno, []).append(dict(
-                    box=_one_line_box(x0, y0, x1, size, y1 - y0), text=piece, block=block, size=size * 0.95, bold=bold))
+                    box=_one_line_box(x0, top, x1, s, y1 - top), text=piece, block=block, size=s, bold=False))
 
     # one size per heading level for the whole paper: the original size of that level (never below the
     # body text, never above the level above it), shrunk together if any heading of the level doesn't fit
@@ -382,7 +441,9 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         w["scale"] = scale
         fit[w["level"]] = min(fit.get(w["level"], 1.0), max(scale, 0.85))  # one odd heading can't drag a level down
     for w in heads:
-        w["size"] = level_size[w["level"]] * fit[w["level"]]
+        w["size"] = s = level_size[w["level"]] * fit[w["level"]]
+        top = w["base"] - rise * s
+        w["box"] = _one_line_box(w["x0"], top, w["x1"], s, w["rect"].y1 - top)
 
     for pno in sorted(set(redact) | set(writes)):
         page = doc[pno]
