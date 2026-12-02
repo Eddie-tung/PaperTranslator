@@ -354,7 +354,7 @@ def _overlap_ratio(inner: pymupdf.Rect, outer: pymupdf.Rect) -> float:
 ANCHOR_KINDS = ("figure", "table", "caption", "heading", "title", "author", "footnote")
 MIN_GAP_RATIO = 0.4  # a stretch that does not fit first squeezes its gaps down to 40 % ...
 MIN_FONT_SCALE = 0.6  # ... then shrinks all its paragraphs by one common factor
-MIN_TAIL_LINES = 3  # fewer lines than this at a column's foot: move the paragraph on if there is room
+MIN_TAIL_LINES = 3  # fewer lines than this at a column's foot: no blank line kept below them
 PARA_GAP_LINES = 2.0  # gap between two translated paragraphs, in Chinese lines, as far as there is room
 
 
@@ -517,14 +517,6 @@ def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     return {"scale": scale, "spare": limit - y, "room": room}
 
 
-def _lines(p: dict, probe: _Probe) -> int:
-    """How many Chinese lines a piece took in its last layout."""
-    if not p["text"]:
-        return 0
-    one, _ = probe.height("中", p["block"], p["rect"].width, p["s"], p["orig"])
-    return max(1, round((p["need"] - one) / (1.25 * p["s"])) + 1)
-
-
 def _resplit(pieces: list[dict], counts: list[float]) -> list[str]:
     """The paragraph cut into pieces of about these many characters; a count of 0 = an empty piece."""
     keep = [i for i, c in enumerate(counts) if c >= 1]
@@ -543,8 +535,7 @@ def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Pr
     """Place all flowing items. A paragraph broken over columns / pages is re-split (up to twice):
     - it fits where it starts: it ends there (the rest of the column stays blank);
     - it goes on in the next column: this column is filled but its bottom line is left blank;
-    - fewer than MIN_TAIL_LINES would stay behind and the next column takes the whole paragraph
-      without squeezing anything: the whole paragraph moves there; else this column is filled up.
+    - fewer than MIN_TAIL_LINES would stay behind: no blank line, this column is filled up.
     Returns the stretches."""
     for attempt in range(3):
         for pieces in paragraphs:  # pieces followed by more of their paragraph
@@ -563,24 +554,53 @@ def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Pr
             counts = [float(len(p["text"])) for p in pieces]
             for k, p in enumerate(pieces[:-1]):
                 seg, st = seg_of.get(id(p), (None, None))
-                if not seg or seg[-1] is not p or st["scale"] != 1.0:
+                # (a column that had to shrink its font has a negative room: text goes back to the next)
+                if not seg or seg[-1] is not p:
                     continue
                 pitch = 1.25 * p["s"]
-                have = _lines(p, probe)
-                fit = have + int((st["room"] + 0.25 * pitch) // pitch)  # lines this column can hold
                 rest = sum(counts[k + 1:])
-                if counts[k] + rest <= counts[k] * fit / have:
-                    target = counts[k] + rest  # the paragraph ends in this column
+                total = counts[k] + rest
+                avail = p["need"] + st["room"]  # box height this piece may take in its column
+
+                def cand(c: float) -> list[float]:  # counts with c characters in piece k
+                    out, left = counts[:k] + [c], total - c
+                    for j in range(k + 1, len(pieces)):
+                        out.append(left if j == len(pieces) - 1 else min(counts[j], left))
+                        left -= out[-1]
+                    return out
+
+                def height(c: float) -> float:  # measured on the very cut _resplit will make
+                    text = _resplit(pieces, cand(c))[k]
+                    return probe.height(text, p["block"], p["rect"].width, p["s"], p["orig"])[0]
+
+                def most(h: float) -> float:  # the most characters whose piece is at most h high
+                    lo, hi = 1.0, total - 1
+                    while hi - lo > 1:
+                        mid = float((lo + hi) // 2)
+                        lo, hi = (mid, hi) if height(mid) <= h else (lo, mid)
+                    return lo
+
+                def next_takes(c: float) -> bool:  # the next column has room for what is handed on
+                    q = pieces[k + 1]
+                    nseg, nst = seg_of.get(id(q), (None, None))
+                    if nst is None:
+                        return False
+                    text = _resplit(pieces, cand(c))[k + 1]
+                    grow = probe.height(text, q["block"], q["rect"].width, q["s"], q["orig"])[0] - q["need"]
+                    return grow <= nst["room"] + 0.5
+
+                if height(total) <= avail + 0.5:
+                    target = total  # the paragraph ends in this column
                 else:
-                    lines = fit - 1  # it goes on: keep the bottom line blank
-                    if lines < MIN_TAIL_LINES:
-                        nxt = seg_of.get(id(pieces[k + 1]), (None, None))[1]
-                        if nxt and nxt["scale"] == 1.0 and nxt["room"] >= (have + 0.5) * pitch:
-                            lines = 0  # the next column takes it all, nothing squeezed
-                        else:
-                            lines = fit  # stays here, the column filled up as far as it goes
-                    target = counts[k] * max(0, lines) / have
-                move = max(-counts[k], min(target - counts[k], rest))
+                    target = most(avail - pitch)  # it goes on: keep the bottom line blank ...
+                    one = probe.height("中", p["block"], p["rect"].width, p["s"], p["orig"])[0]
+                    if round((height(target) - one) / pitch) + 1 < MIN_TAIL_LINES or not next_takes(target):
+                        # ... unless only a few lines would stay, or the next column has no room for
+                        # the extra line: then this column is filled up
+                        target = most(avail)
+                        if target < counts[k] and not next_takes(target):
+                            target = counts[k]  # handing text on would only overfill the next one
+                move = max(-counts[k] + 1, min(target - counts[k], rest))  # never emptied
                 if abs(move) >= 1:
                     counts[k] += move
                     if move < 0:  # handed on to the next piece
