@@ -147,16 +147,68 @@ def get_doc(doc_id: str) -> dict:
     return _docs[doc_id]
 
 
-def ingest(data: bytes, name: str, source: str = "", path: str = "") -> dict:
-    """path: the file on this computer it came from (right-click menu / folder view), shown in the side bar"""
-    if not data.startswith(b"%PDF"):
-        raise HTTPException(400, "這不是 PDF 檔")
-    doc_id = file_id(data)
-    d = DOCS / doc_id
-    if not (d / "blocks.json").exists():
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "paper.pdf").write_bytes(data)
-        parse_pdf(d / "paper.pdf", d)
+# ---------------------------------------------------------------- parse progress
+# A first open parses the paper (DocLayout-YOLO page by page): tens of seconds. The reader shows a progress
+# card meanwhile and polls /api/progress/<job>. job: chosen by the page that asked, or made up here (the
+# right-click launcher), and announced to every open reader page over /api/events.
+_jobs: dict[str, dict] = {}
+
+
+def _job_start(job: str, name: str, loop: asyncio.AbstractEventLoop | None) -> str:
+    import uuid
+    job = job if re.fullmatch(r"[0-9a-zA-Z-]{1,40}", job or "") else uuid.uuid4().hex[:12]
+    now = time.time()
+    for k in [k for k, v in _jobs.items() if v.get("end") and now - v["end"] > 60]:  # finished a while ago
+        _jobs.pop(k, None)
+    _jobs[job] = {"frac": 0.0, "label": "準備中", "name": name, "done": False, "error": "", "t0": now}
+    if loop is not None:
+        for c in list(_clients):
+            loop.call_soon_threadsafe(c["q"].put_nowait, {"parsing": {"job": job, "name": name}})
+    return job
+
+
+def _job_update(job: str, frac: float, label: str):
+    if job in _jobs:
+        _jobs[job].update(frac=round(frac, 3), label=label)
+
+
+def _job_end(job: str, error: str = ""):
+    if job in _jobs:
+        _jobs[job].update(done=True, error=error, end=time.time(), **({} if error else {"frac": 1.0}))
+
+
+@app.get("/api/progress/{job}")
+def progress(job: str):
+    j = _jobs.get(job)
+    if not j:
+        return {"known": False}
+    return {"known": True, **{k: j[k] for k in ("frac", "label", "name", "done", "error")},
+            "elapsed": round(j.get("end", time.time()) - j["t0"], 1)}
+
+
+def ingest(data: bytes, name: str, source: str = "", path: str = "", job: str = "",
+           loop: asyncio.AbstractEventLoop | None = None, job_started: bool = False) -> dict:
+    """path: the file on this computer it came from (right-click menu / folder view), shown in the side bar.
+    job / loop: progress reporting (see _jobs); job_started: the caller already made the job (download)"""
+    try:
+        if not data.startswith(b"%PDF"):
+            raise HTTPException(400, "這不是 PDF 檔")
+        doc_id = file_id(data)
+        d = DOCS / doc_id
+        if not (d / "blocks.json").exists():
+            if not job_started:  # a paper opened before needs no card: it opens at once
+                job = _job_start(job, name, loop)
+                job_started = True
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "paper.pdf").write_bytes(data)
+            parse_pdf(d / "paper.pdf", d, progress=lambda f, s: _job_update(job, f, s))
+    except Exception as e:
+        if job_started:
+            _job_end(job, e.detail if isinstance(e, HTTPException) else f"{type(e).__name__}: {e}")
+        raise
+    if job_started:
+        _job_end(job)
+    if not (d / "info.json").exists():
         (d / "info.json").write_text(json.dumps(
             {"name": name, "source": source, "added": time.time()}, ensure_ascii=False), encoding="utf-8")
     if path:
@@ -179,14 +231,16 @@ def enforce_storage_limit(keep: set[str] = frozenset()):
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...), source: str = Form(""), path: str = Form("")):
+async def upload(file: UploadFile = File(...), source: str = Form(""), path: str = Form(""), job: str = Form("")):
     data = await file.read()
-    return await asyncio.to_thread(ingest, data, file.filename or "paper.pdf", source, path)
+    return await asyncio.to_thread(ingest, data, file.filename or "paper.pdf", source, path, job,
+                                   asyncio.get_running_loop())
 
 
 # ---------------------------------------------------------------- folder view
 class PathReq(BaseModel):
     path: str
+    job: str = ""
 
 
 @app.get("/api/folders")
@@ -200,7 +254,7 @@ async def open_path(req: PathReq):
     if p.suffix.lower() != ".pdf" or not p.is_file():
         raise HTTPException(404, f"找不到這個 PDF：{p}")
     data = await asyncio.to_thread(p.read_bytes)
-    return await asyncio.to_thread(ingest, data, p.name, "", str(p))
+    return await asyncio.to_thread(ingest, data, p.name, "", str(p), req.job, asyncio.get_running_loop())
 
 
 @app.get("/api/daily")
@@ -293,6 +347,7 @@ async def pick_folder():
 
 class UrlReq(BaseModel):
     url: str
+    job: str = ""
 
 
 @app.post("/api/open_url")
@@ -301,13 +356,26 @@ async def open_url(req: UrlReq):
     m = re.match(r"https?://(?:www\.)?arxiv\.org/(?:abs|html|pdf)/([^?#]+?)(?:\.pdf)?/?$", url)
     if m:  # arXiv abs / html page -> pdf
         url = f"https://arxiv.org/pdf/{m.group(1)}"
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True,
-                                 headers={"User-Agent": "paper-translator/1.0"}) as client:
-        r = await client.get(url)
-    if r.status_code != 200:
-        raise HTTPException(502, f"下載失敗 HTTP {r.status_code}")
     name = url.rstrip("/").split("/")[-1]
-    return await asyncio.to_thread(ingest, r.content, name, url)
+    job = _job_start(req.job, name, asyncio.get_running_loop())  # the download alone can take a while
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True,
+                                     headers={"User-Agent": "paper-translator/1.0"}) as client:
+            async with client.stream("GET", url) as r:
+                if r.status_code != 200:
+                    raise HTTPException(502, f"下載失敗 HTTP {r.status_code}")
+                total = int(r.headers.get("content-length") or 0)
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    buf += chunk
+                    mb = f"{len(buf) / 1e6:.1f}" + (f" / {total / 1e6:.1f}" if total else "")
+                    # the download is shown as its own 0..100%; the parse starts again from 0
+                    _job_update(job, min(len(buf) / total, 1.0) if total else 0.0, f"下載中 {mb} MB")
+    except Exception as e:
+        _job_end(job, e.detail if isinstance(e, HTTPException) else f"下載失敗：{e}")
+        raise
+    _job_update(job, 0.0, "準備解析")
+    return await asyncio.to_thread(ingest, bytes(buf), name, url, "", job, None, True)
 
 
 @app.get("/api/docs")
@@ -498,10 +566,16 @@ async def edit_picture(doc_id: str, block_id: int, req: ImageEdit):
 
 
 @app.post("/api/docs/{doc_id}/reparse")
-async def reparse(doc_id: str):
+async def reparse(doc_id: str, job: str = ""):
     d = _doc_dir(doc_id)
     old = json.loads((d / "blocks.json").read_text(encoding="utf-8")) if (d / "blocks.json").exists() else None
-    await asyncio.to_thread(parse_pdf, d / "paper.pdf", d)
+    job = _job_start(job, (old or {}).get("title", doc_id), asyncio.get_running_loop())
+    try:
+        await asyncio.to_thread(parse_pdf, d / "paper.pdf", d, None, lambda f, s: _job_update(job, f * 0.95, s))
+    except Exception as e:
+        _job_end(job, f"{type(e).__name__}: {e}")
+        raise
+    _job_update(job, 0.95, "搬移翻譯")
     _docs.pop(doc_id, None)
     if old:  # formulas cut differently now: carry the translations over instead of translating again
         import tr_migrate
@@ -510,7 +584,8 @@ async def reparse(doc_id: str):
         await asyncio.to_thread(tr_migrate.migrate, old, new, load_config(), cache, key_text, rules.should_translate)
     for k in [k for k in _exports if k[0] == doc_id]:  # same translations, new layout
         _exports.pop(k)
-    return {"ok": True}
+    _job_end(job)
+    return {"ok": True, "job": job}
 
 
 # ---------------------------------------------------------------- translation

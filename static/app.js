@@ -33,6 +33,74 @@ async function api(path, opts = {}) {
   }
   return r.json();
 }
+
+// ------------------------------------------------------------------ parse progress card
+// The first open of a paper parses it (layout analysis page by page): the server keeps its progress
+// under a job id (/api/progress/<job>). A page that opens a paper picks the id itself; papers opened from
+// the right-click menu are announced over /api/events ({parsing: {job, name}}).
+const jobs = new Map();  // job -> {stop}
+function newJobId() {
+  return (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : Math.random().toString(16).slice(2)).slice(0, 12);
+}
+function fmtElapsed(s) {
+  s = Math.floor(s);
+  return s < 60 ? `已 ${s} 秒` : `已 ${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+}
+// own: this page asked for it; the card shows only once the server says it is parsing (a paper opened
+// before has no job and opens at once). Otherwise polling gives up when the job stays unknown.
+function trackJob(job, name = "", own = false) {
+  if (jobs.has(job)) return jobs.get(job);
+  let el = null, stopped = false, unknownSince = Date.now();
+  const t = {
+    stop() { stopped = true; jobs.delete(job); if (el) el.remove(); },
+  };
+  jobs.set(job, t);
+  const render = (p) => {
+    if (!el) {
+      el = h("div", "parse-card");
+      el.innerHTML = `<div class="pc-head"><span class="pc-name"></span><span class="pc-pct"></span></div>
+        <div class="pc-bar"><i></i></div><div class="pc-msg"><span class="pc-stage"></span><span class="pc-time"></span></div>`;
+      $("#parseJobs").append(el);
+    }
+    const pct = Math.round((p.frac || 0) * 100);
+    el.classList.toggle("indet", !p.frac && !p.done);
+    el.querySelector(".pc-name").textContent = p.name || name || "論文";
+    el.querySelector(".pc-name").title = p.name || name || "";
+    el.querySelector(".pc-pct").textContent = p.frac || p.done ? `${pct}%` : "";
+    el.querySelector(".pc-bar i").style.width = `${pct}%`;
+    el.querySelector(".pc-stage").textContent = p.label || "";
+    el.querySelector(".pc-time").textContent = fmtElapsed(p.elapsed || 0);
+  };
+  const tick = async () => {
+    if (stopped) return;
+    let p = null;
+    try { p = await api(`/api/progress/${job}`); } catch {}
+    if (stopped) return;
+    if (p && p.known) {
+      unknownSince = Date.now();
+      render(p);
+      if (p.done) {
+        if (!own) {  // own requests: the caller removes the card once the paper is on screen
+          if (p.error) toast("解析失敗：" + p.error);
+          setTimeout(() => t.stop(), p.error ? 0 : 800);
+        }
+        return;
+      }
+    } else if (!own && Date.now() - unknownSince > 10000) {
+      return t.stop();
+    }
+    setTimeout(tick, 400);
+  };
+  tick();
+  return t;
+}
+// Run an open request (upload / path / url) with a job id and its progress card
+async function withProgress(name, run) {
+  const job = newJobId();
+  const t = trackJob(job, name, true);
+  try { return await run(job); }
+  finally { t.stop(); }
+}
 // Rebuild formulas from the original glyph order and relative baselines.
 const MATH_SUBSCRIPT = "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎";
 const MATH_SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾";
@@ -353,11 +421,11 @@ function renderFolders(tree, inLibrary) {
 
 async function openPath(f) {
   try {
-    toast("開啟中…（第一次開會先分析版面）", 20000);
-    const r = await api("/api/open_path", { method: "POST", headers: { "Content-Type": "application/json" },
-                                            body: JSON.stringify({ path: f.path }) });
-    $("#toast").hidden = true;
-    await openDoc(r.id);
+    await withProgress(f.path.split(/[\\/]/).pop(), async (job) => {
+      const r = await api("/api/open_path", { method: "POST", headers: { "Content-Type": "application/json" },
+                                              body: JSON.stringify({ path: f.path, job }) });
+      await openDoc(r.id);
+    });
   } catch (e) { toast("開啟失敗：" + e.message); }
 }
 
@@ -407,24 +475,25 @@ function renderRecent(list) {
 // ------------------------------------------------------------------ open / render
 async function uploadFile(file) {
   if (!file || !/pdf$/i.test(file.type || file.name)) return toast("請選擇 PDF 檔");
-  toast(`解析中：${file.name}`, 60000);
-  const fd = new FormData();
-  fd.append("file", file);
   try {
-    const r = await api("/api/upload", { method: "POST", body: fd });
-    await openDoc(r.id);
-    toast("解析完成", 1500);
+    await withProgress(file.name, async (job) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      fd.append("job", job);
+      const r = await api("/api/upload", { method: "POST", body: fd });
+      await openDoc(r.id);
+    });
   } catch (e) { toast("開啟失敗：" + e.message); }
 }
 
 async function openUrl(url) {
-  toast("下載並解析中…", 60000);
   try {
-    const r = await api("/api/open_url", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }),
+    await withProgress(url.replace(/\/+$/, "").split("/").pop(), async (job) => {
+      const r = await api("/api/open_url", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url, job }),
+      });
+      await openDoc(r.id);
     });
-    await openDoc(r.id);
-    toast("解析完成", 1500);
   } catch (e) { toast("開啟失敗：" + e.message); }
 }
 
@@ -1148,6 +1217,7 @@ function connectEvents() {
   es.onmessage = (e) => {
     const msg = JSON.parse(e.data);
     if (msg.hello) { clientId = msg.hello; markActive(); }
+    if (msg.parsing) trackJob(msg.parsing.job, msg.parsing.name);  // e.g. a PDF opened from the right-click menu
     if (msg.show) {
       refreshLibrary();
       if (!doc || doc.id !== msg.show) openDoc(msg.show).catch((err) => toast(err.message));

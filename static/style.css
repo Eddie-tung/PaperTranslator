@@ -145,6 +145,28 @@ body.mode-tr .blk.has-tr .tr { color: var(--text); margin-top: 0; }
   position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 60; max-width: 90vw;
   background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px; font-size: 14px;
 }
+/* first open of a paper: parse progress (one card per paper being parsed) */
+#parseJobs {
+  position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); z-index: 55;
+  display: flex; flex-direction: column; gap: 10px; width: min(420px, 90vw); pointer-events: none;
+}
+.parse-card {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / .16); pointer-events: auto;
+}
+.parse-card .pc-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; }
+.parse-card .pc-name { flex: 1; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.parse-card .pc-pct { font-size: 20px; font-variant-numeric: tabular-nums; color: var(--accent); }
+.parse-card .pc-bar { height: 8px; border-radius: 4px; background: var(--code); overflow: hidden; }
+.parse-card .pc-bar i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .4s ease; }
+/* no number yet (a download without a size, the first moments): a moving stripe says "working" */
+.parse-card.indet .pc-bar i {
+  width: 35% !important; animation: pc-slide 1.3s ease-in-out infinite;
+}
+@keyframes pc-slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+.parse-card .pc-msg { margin-top: 8px; font-size: 13px; color: var(--muted); display: flex; gap: 8px; }
+.parse-card .pc-msg .pc-stage { flex: 1; }
+.parse-card .pc-msg .pc-time { font-variant-numeric: tabular-nums; }
 dialog {
   border: 1px solid var(--line); border-radius: 12px; background: var(--bg); color: var(--text);
   width: min(560px, calc(100vw - 32px)); padding: 0;

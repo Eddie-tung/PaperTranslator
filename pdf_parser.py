@@ -2740,13 +2740,15 @@ def _in_zone(zone_info, pno: int, r: pymupdf.Rect) -> bool:
 _parse_lock = Lock()
 
 
-def parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | None = None) -> dict:
+def parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | None = None,
+              progress=None) -> dict:
+    """progress(frac, label): called along the way (frac 0..1, label for the reader's progress card)"""
     # The parser's per-paper state and MuPDF's quad setting are process-wide.
     with _parse_lock:
-        return _parse_pdf(pdf_path, out_dir, use_layout)
+        return _parse_pdf(pdf_path, out_dir, use_layout, progress or (lambda f, s: None))
 
 
-def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | None) -> dict:
+def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | None, progress) -> dict:
     if use_layout is None:
         use_layout = layout.available()
     pdf_path, out_dir = Path(pdf_path), Path(out_dir)
@@ -2755,6 +2757,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
     for old in img_dir.glob("m*.png"):  # inline-formula crops of a previous parse
         old.unlink()
     _math_seq[0] = 0
+    progress(0.0, "讀取 PDF")
     doc = pymupdf.open(pdf_path)
 
     # body font size = most common size weighted by characters
@@ -2798,9 +2801,13 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
             if len(t["text"]) < 150:
                 seen_on.setdefault(t["text"].strip(), set()).add(pno)
     marks = {t for t, pg in seen_on.items() if len(pg) >= 3}
+    progress(0.05, "讀取 PDF")
 
     raw: list[dict] = []
+    n_pages = doc.page_count
     for pno, page in enumerate(doc):
+        # the slow part (DocLayout-YOLO per page): 5% .. 75%
+        progress(0.05 + 0.70 * pno / max(n_pages, 1), f"分析版面 第 {pno + 1} / {n_pages} 頁")
         det = layout.detect(page) if use_layout else None
         regions, algos, texts = page_regions(page, body, det)
         # no images inside the reference list, except real captioned figures / tables
@@ -2927,6 +2934,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
                 it["box"] = [pno, round(clip.x0, 1), round(clip.y0, 1), round(clip.x1, 1), round(clip.y1, 1)]
             raw.append(it)
 
+    progress(0.75, "整理段落")
     # watermarks / running headers ("FOR REVIEW ONLY", journal name): the same short text on 3+ pages
     # (some styles repeat the paper TITLE as a small running header — keep the big copy on page 1)
     pages_of: dict[str, set] = {}
@@ -3008,6 +3016,8 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
     section, title = "", ""
     out = []
     for i, b in enumerate(blocks):
+        if i % 10 == 0:  # inline-formula crops: 78% .. 98%
+            progress(0.78 + 0.20 * i / max(len(blocks), 1), f"擷取公式圖 {i} / {len(blocks)}")
         if b["kind"] == "title" and not title:
             title = b["text"]
         if b["kind"] == "heading":
@@ -3045,6 +3055,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
         "pages": doc.page_count, "body_size": body, "scanned": _DOC["scanned"], "blocks": out,
     }
     (out_dir / "blocks.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    progress(1.0, "完成")
     return meta
 
 
