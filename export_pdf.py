@@ -3,7 +3,10 @@
 reader:     the web reader's layout re-typeset on A4 — each paragraph followed by its translation,
             figures / tables / equations as images in place (mode "bi" = bilingual, "tr" = Chinese only).
 translated: each translated paragraph's English is redacted (images / vector drawings are kept)
-            and the Chinese is typeset into the same rectangle, shrinking the font if needed.
+            and the Chinese is typeset in its place. Paragraphs between two fixed things (figures,
+            tables, captions, headings, footnotes, rules) are laid out one after the other, so the
+            Chinese being shorter or longer than the English moves them a little instead of leaving
+            holes or shrinking the font (see _reflow; reflow=False = every paragraph in its own rectangle).
 dual:       original page on the left, translated page on the right.
 """
 from __future__ import annotations
@@ -623,7 +626,7 @@ def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Pr
 
 
 def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto-sans", *,
-                     assets_dir: str | Path | None = None, reflow: bool = False) -> pymupdf.Document:
+                     assets_dir: str | Path | None = None, reflow: bool = True) -> pymupdf.Document:
     doc = pymupdf.open(pdf_path)
     font_archive, font_face = _font_css(font)
     doc_dir = Path(assets_dir) if assets_dir is not None else Path(pdf_path).parent
