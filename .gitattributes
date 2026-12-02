@@ -1,0 +1,13 @@
+# shell scripts run on Linux / macOS: never check them out with Windows line endings
+*.sh text eol=lf
+*.command text eol=lf
+deploy/ptctl text eol=lf
+# Windows launchers keep CRLF
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.vbs text eol=crlf
+# binaries
+*.onnx binary
+*.ttf binary
+*.png binary
+*.ico binary

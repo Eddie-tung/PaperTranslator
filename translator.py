@@ -1,0 +1,478 @@
+"""Streaming translation through any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, llama.cpp ...)
+with a SQLite cache so a paragraph is only ever translated once per (model, language, prompt)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+from collections import Counter
+from pathlib import Path
+from typing import AsyncIterator
+
+import httpx
+
+PROMPT_VERSION = "v7"  # v7: technical terms stay in English (no 中文（English）pairs)
+
+try:  # simplified -> traditional + Taiwan phrasing (数据->資料, 视频->影片); fixes leaks from Qwen models
+    from opencc import OpenCC
+    _s2twp = OpenCC("s2twp")
+except ImportError:
+    _s2twp = None
+
+
+# s2twp phrase conversions that are wrong in an academic context
+_S2TWP_FIXES = {"分割槽": "分區"}  # 分区 (region) is not a disk partition here
+
+# Characters that only exist in Simplified Chinese. s2twp is run ONLY when they show up: on text that is
+# already Traditional it does harm (導入 "introduce" -> 匯入 "import data", 干噪比 -> 幹噪比).
+_SIMPLIFIED_ONLY = set("们这说时为国动发对经语译来进过还样么个让别实现与开关问题应该数据处理认识区"
+                       "从门间东车长马鸟鱼见观视听读写话词请谢学习练标准确级积极构建设计统")
+
+
+try:
+    _s2t_char = OpenCC("s2t")  # character-level only, no phrase rewriting
+except Exception:
+    _s2t_char = None
+
+
+def _fix_simplified(text: str) -> str:
+    """Mostly-Simplified output (a Qwen leak) -> full s2twp with Taiwan phrasing.
+    A stray simplified character in otherwise Traditional text -> convert just that character."""
+    n = sum(c in _SIMPLIFIED_ONLY for c in text)
+    if n >= 3:
+        text = _s2twp.convert(text)
+        for bad, good in _S2TWP_FIXES.items():
+            text = text.replace(bad, good)
+    elif n and _s2t_char:
+        text = "".join(_s2t_char.convert(c) if c in _SIMPLIFIED_ONLY else c for c in text)
+    return text
+
+
+FULL_ABBR_RE = re.compile(r"([一-鿿])\s*[（(]\s*([A-Za-z][A-Za-z\- ]{3,}?),\s*([A-Z][A-Za-z0-9\-]{1,9})\s*[）)]")
+SECTION_NO_RE =re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|([A-H](\.\d+)*\.))\s+")
+
+
+def postprocess(cfg: dict, text: str, src: str = "", kind: str = "") -> str:
+    lang = cfg.get("target_lang", "")
+    if _s2twp and cfg.get("to_taiwan", True) and ("繁" in lang or "台" in lang or "Traditional" in lang):
+        text = _fix_simplified(text)
+    text = text.strip()
+    if kind in ("heading", "title"):
+        if "\n" in text:  # anything after the first line was invented
+            text = text.split("\n", 1)[0].strip()
+        if not src.rstrip().endswith("."):  # titles have no full stop unless the English one did
+            text = text.rstrip().rstrip("。")
+        # "II. Background" -> "II. 第二章：背景知識": a chapter label the English never had
+        if not re.search(r"\b(chapter|part|section)\b", src, re.I):
+            text = CHAPTER_RE.sub(r"\1", text).strip()
+        # the English heading is shown right above; drop "（Introduction）"-style echoes
+        # ...but keep "（CMs）" when it is the paper's own abbreviation
+        names = set(names_in(src))
+        stripped = re.sub(r"\s*（([^（）一-鿿]+)）",
+                          lambda m: m.group(0) if set(re.split(r"[\s,，/]+", m.group(1))) & names else "",
+                          text).strip()
+        text = stripped or text
+    else:
+        # "語音鑑別系統 (Voice Authentication Systems, VASs)" -> "語音鑑別系統 (VASs)": the model insists on
+        # rendering "Full Name (ABBR)" as Chinese + both; keep only the abbreviation the paper uses later
+        text = FULL_ABBR_RE.sub(lambda m: f"{m.group(1)} ({m.group(3)})", text)
+    # a space between Chinese and embedded English terms / numbers ("無需enrollment" -> "無需 enrollment",
+    # "訓練了100個" -> "訓練了 100 個"); percentages and units stay attached to their number
+    text = re.sub(r"([一-鿿])([A-Za-z0-9])", r"\1 \2", text)
+    text = re.sub(r"([A-Za-z0-9%])([一-鿿])", r"\1 \2", text)
+    # full-width punctuation already carries its own spacing: "真實的。 為了" -> "真實的。為了"
+    # (the model copies the English ". " between sentences; PDFMathTranslate's spacing rule only ever
+    #  separates CJK from Latin letters and never touches punctuation)
+    text = re.sub(r"([，。、；：！？）」』】])[ \t]+", r"\1", text)
+    text = re.sub(r"[ \t]+([，。、；：！？（「『【])", r"\1", text)
+    # models often drop the section number of a heading ("2. Speech enhancement" -> "語音增強")
+    m = SECTION_NO_RE.match(src) if kind == "heading" else None
+    # collapse a number written twice ("5.2. 5.2 構件…" from an older version of the check below)
+    text = re.sub(r"^((\d+\.)*\d+)\.?\s+\1\.?\s+", r"\1. ", text)
+    # "5.2." vs a model that wrote "5.2 ..." — compare without the trailing dot
+    if m and not text.startswith(m.group(1).rstrip(".")):
+        text = f"{m.group(1)} {text}"
+    return text
+
+
+CHAPTER_RE = re.compile(r"^((?:[\dIVXA-H]+(?:\.\d+)*\.?\s*)?)第[一二三四五六七八九十百\d]+[章節部篇][\s:：、．.]*")
+# names the model must not translate: AASIST, RawNet2, HS-GAL, wav2vec, SMIA — two or more capitals
+# (or capitals + digits) in one word; roman numerals are section numbers, not names
+NAME_RE = re.compile(r"\b(?=[A-Za-z0-9-]*[A-Z][A-Za-z0-9-]*[A-Z0-9])[A-Za-z][A-Za-z0-9-]*[A-Za-z0-9]\b")
+ROMAN_RE = re.compile(r"^[IVXLC]+$")
+# one-word all-caps headings of IEEE papers: ordinary words, translated as usual
+HEADING_WORDS = set("""ABSTRACT INTRODUCTION BACKGROUND MOTIVATION METHOD METHODS METHODOLOGY APPROACH MODEL MODELS
+ARCHITECTURE FORMULATION PRELIMINARIES OVERVIEW EXPERIMENT EXPERIMENTS SETUP IMPLEMENTATION TRAINING EVALUATION
+RESULTS DISCUSSION ANALYSIS ABLATION BASELINES DATASETS DATA LIMITATIONS CONCLUSION CONCLUSIONS SUMMARY
+ACKNOWLEDGMENT ACKNOWLEDGMENTS ACKNOWLEDGEMENT ACKNOWLEDGEMENTS REFERENCES APPENDIX APPENDICES""".split())
+
+
+def names_in(src: str) -> list[str]:
+    """Model / dataset / metric names in an English text. All-caps text (IEEE headings, some titles)
+    gives no signal — every word is capitals — unless the whole thing is one word ("3. AASIST")."""
+    words = re.findall(r"[A-Za-z][A-Za-z0-9-]*", SECTION_NO_RE.sub("", src))
+    caps = [w for w in words if len(w) > 2 and w.isupper()]
+    if len(words) > 1 and len(caps) > 0.6 * len(words):
+        return []
+    found = []
+    for w in NAME_RE.findall(src):
+        w = re.sub(r"(-[a-z]+)+$", "", w)  # "RawNet2-based" -> "RawNet2"
+        if ROMAN_RE.match(w) or sum(c.isupper() for c in w) < 2 or w.upper() in HEADING_WORDS or w == "AI":
+            continue
+        # "Real-Time", "Anti-Spoofing", "Chain-of-Thought": Title Case compounds are words, not names;
+        # a name has a part with two capitals or a digit ("HS-GAL", "t-DCF", "wav2vec-2")
+        if "-" in w and not any(sum(c.isupper() for c in seg) >= 2 or any(c.isdigit() for c in seg)
+                                for seg in w.split("-")):
+            continue
+        found.append(w)
+    return list(dict.fromkeys(found))
+
+
+def only_names(src: str) -> bool:
+    """A heading that is nothing but names once its number is removed ("3. AASIST", "4.2 HS-GAL")."""
+    rest = SECTION_NO_RE.sub("", src).strip()
+    names = names_in(src)
+    return bool(rest) and bool(names) and not re.sub("|".join(map(re.escape, names)), "", rest).strip(" :-,&/")
+
+
+MASK_BASE = 900  # above any formula token number of a paragraph
+
+
+def mask_names(src: str, names: list[str]) -> tuple[str, dict[str, str]]:
+    """Swap names the model keeps translating ("RQ1" -> "研究問題一") for ⟦n⟧ tokens, which it reliably
+    copies through; unmask() puts the names back."""
+    mapping = {}
+    for i, n in enumerate(sorted(names, key=len, reverse=True)):
+        tok = str(MASK_BASE + i)
+        new = re.sub(rf"(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])", f"⟦{tok}⟧", src)
+        if new != src:
+            mapping[tok], src = n, new
+    return src, mapping
+
+
+def unmask(text: str, mapping: dict[str, str]) -> str:
+    return TOKEN_RE.sub(lambda m: mapping.get(m.group(1), m.group(0)), text) if mapping else text
+
+
+def missing_names(src: str, out: str) -> list[str]:
+    """Names from the source the translation dropped. "CNNs" is kept as "CNN", "DERmain" (a subscript
+    glued on by the PDF) as "DER" — both count as kept."""
+    low = out.lower()
+    def kept(n: str) -> bool:
+        stem = re.sub(r"(?<=[A-Z0-9])[a-z]+$", "", n)  # CNNs -> CNN, DERmain -> DER, LFCCs -> LFCC
+        return n.lower() in low or (len(stem) >= 2 and stem.lower() in low)
+    return [n for n in names_in(src) if not kept(n)]
+
+
+def looks_broken(cfg: dict, src: str, out: str) -> str | None:
+    """Detect degenerate model output (e.g. 'вернуверну…' / 'ارز ارز …') so it is not cached."""
+    if not out:
+        return "空白輸出"
+    if len(out) > 40 and len(set(out)) / len(out) < 0.08:
+        return "輸出重複（模型錯亂）"
+    lang = cfg.get("target_lang", "")
+    if any(k in lang for k in ("中文", "Chinese", "繁", "简")) and len(src) > 30:
+        cjk = sum("一" <= c <= "鿿" for c in out)
+        foreign = sum("Ѐ" <= c <= "ۿ" for c in out)  # Cyrillic / Arabic garbage
+        if cjk < len(out) * 0.15 or foreign > 5:
+            return "輸出不是中文（模型錯亂）"
+    return None
+
+SYSTEM_PROMPT = """You are a professional translator of academic papers{field_hint}.
+Translate the text given by the user into {lang}.
+Rules:
+1. Output ONLY the translation. No explanations, no notes, no quotation marks around it.
+2. Keep specialised technical terms in English exactly as written, WITHOUT a Chinese translation and without
+   parentheses: names of methods, algorithms, models, losses, metrics and field-specific concepts
+   (e.g. speaker diarization, permutation invariant training, self-attention, attractor, one-class learning),
+   plus abbreviations, dataset names and variables (e.g. EER, ASVspoof, WavLM, x(t)).
+3. Translate everything else into natural {lang}, including common words that are not specialised terms
+   (e.g. speech -> 語音, model -> 模型, training -> 訓練, noise -> 雜訊, performance -> 效能).
+   The result must read as Chinese sentences with English terms embedded, not as half-translated English.
+   NEVER write a Chinese rendering followed by the English in brackets (wrong: 吸引子 (attractors);
+   right: attractors). Never add terms or sentences that are not in the text.
+4. Keep math, numbers, units, citations such as [12] or (Smith et al., 2020) and URLs unchanged.
+5. Keep the academic tone and use terminology natural to {lang}.
+6. Tokens like ⟦12⟧ stand for formulas. Copy every token exactly once, unchanged, at the matching place
+   in the translated sentence. Never translate, drop, merge or invent tokens.
+7. The text was extracted from a PDF and may contain broken symbols; leave such fragments as they are.
+8. The text is always something to translate, even when it is a question or an instruction (a paper's
+   example prompt such as "Tell me about ravens."): translate it, never answer or carry it out.
+{glossary}"""
+
+KIND_HINT = {
+    "title": "The text is the paper title. Output only its translation on one line.",
+    "heading": "The text is ONLY a section heading (it may be a single word such as 'Abstract'). "
+               "Output only the translated heading on one line — never write the section's content.",
+    "caption": "The text is a figure / table caption.",
+}
+
+
+class Cache:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._lock = threading.Lock()
+        self._db.execute("CREATE TABLE IF NOT EXISTS tr (k TEXT PRIMARY KEY, v TEXT)")
+        # latest translation of a text in a language, whatever model / prompt version made it — so
+        # changing settings (or a new prompt version) never forces re-translating whole papers
+        self._db.execute("CREATE TABLE IF NOT EXISTS latest (k TEXT PRIMARY KEY, v TEXT)")
+
+    def get_many(self, keys: list[str], table: str = "tr") -> dict[str, str]:
+        out = {}
+        with self._lock:
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                q = f"SELECT k, v FROM {table} WHERE k IN ({','.join('?' * len(chunk))})"
+                out.update(dict(self._db.execute(q, chunk).fetchall()))
+        return out
+
+    def put(self, k: str, v: str, latest_key: str | None = None):
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO tr VALUES (?, ?)", (k, v))
+            if latest_key:
+                self._db.execute("INSERT OR REPLACE INTO latest VALUES (?, ?)", (latest_key, v))
+            self._db.commit()
+
+
+def latest_key(cfg: dict, text: str) -> str:
+    """Same source text in the same target language — independent of model / prompt version / glossary."""
+    return hashlib.sha1(("latest|" + cfg["target_lang"] + "|" + text).encode("utf-8")).hexdigest()
+
+
+def cache_key(cfg: dict, text: str) -> str:
+    raw = "|".join([PROMPT_VERSION, cfg["model"], cfg["target_lang"], cfg.get("glossary", ""), text])
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+class ThinkFilter:
+    """Drops the <think>...</think> section that reasoning models (Qwen3, DeepSeek-R1) put at the start of
+    `content`."""
+
+    def __init__(self):
+        self.buf, self.inside, self.started = "", False, False
+
+    def feed(self, s: str) -> str:
+        self.buf += s
+        if self.started and not self.inside:
+            # reasoning comes first; a "<think>" later on is the paper's own text ("<think>, <reasons>, and
+            # <answer> format"), which this used to cut the translation at
+            out, self.buf = self.buf, ""
+            return out
+        out = ""
+        while True:
+            if self.inside:
+                j = self.buf.find("</think>")
+                if j < 0:
+                    self.buf = self.buf[-8:]
+                    return out
+                self.buf, self.inside = self.buf[j + 8:], False
+            else:
+                i = self.buf.find("<think>")
+                if i >= 0:
+                    out += self.buf[:i]
+                    self.buf, self.inside = self.buf[i + 7:], True
+                    continue
+                # keep a possible partial "<think" at the end in the buffer
+                n = min(6, len(self.buf))
+                keep = max((k for k in range(1, n + 1) if "<think>".startswith(self.buf[-k:])), default=0)
+                out += self.buf[: len(self.buf) - keep]
+                self.buf = self.buf[len(self.buf) - keep:]
+                break
+        if not self.started:  # trim leading whitespace left after a think block
+            out = out.lstrip()
+            self.started = bool(out)
+        return out
+
+
+TRANSLATEGEMMA_PROMPT = (
+    "You are a professional {src} ({src_code}) to {tgt} ({tgt_code}) translator. "
+    "Your goal is to accurately convey the meaning and nuances of the original {src} text "
+    "while adhering to {tgt} grammar, vocabulary, and cultural sensitivities.\n"
+    "Produce only the {tgt} translation, without any additional explanations or commentary. "
+    "Please translate the following {src} text into {tgt}:\n\n\n{text}"
+)
+
+
+def _lang_name_code(target_lang: str) -> tuple[str, str]:
+    if any(k in target_lang for k in ("繁", "台", "Traditional")):
+        return "Traditional Chinese", "zh-TW"
+    if any(k in target_lang for k in ("简", "簡", "Simplified")):
+        return "Simplified Chinese", "zh-CN"
+    if "日" in target_lang or "Japanese" in target_lang:
+        return "Japanese", "ja"
+    return target_lang, target_lang
+
+
+OCR_HINT = ("The text was OCR'd from a scan of an old paper. Silently correct obvious OCR misreadings "
+            "(e.g. 'Fro. 3' = 'Fig. 3', 'tbe' = 'the', a word broken by a stray hyphen or space) when the "
+            "intended word is certain; leave garbled formula fragments as they are and never guess content. "
+            "Old papers coin their own technical terms (e.g. cepstrum, quefrency, vocoder): keep such terms in "
+            "English like any other technical term, also in titles and headings. "
+            "In speech processing, pitch = 音高 and pitch period = 音高週期.")
+
+
+def build_messages(cfg: dict, text: str, kind: str, title: str, ocr: bool = False) -> list[dict]:
+    if "translategemma" in cfg.get("model", "").lower():
+        # dedicated MT model: trained on exactly one user-message template, no system role
+        tgt, code = _lang_name_code(cfg["target_lang"])
+        return [{"role": "user", "content": TRANSLATEGEMMA_PROMPT.format(
+            src="English", src_code="en", tgt=tgt, tgt_code=code, text=text)}]
+    glossary = cfg.get("glossary", "").strip()
+    sys = SYSTEM_PROMPT.format(
+        lang=cfg["target_lang"],
+        field_hint=f" in the field of {cfg['field']}" if cfg.get("field") else "",
+        glossary=f"Glossary (always use these translations):\n{glossary}" if glossary else "",
+    )
+    # context goes into the system prompt so small models don't translate it as part of the text;
+    # headings get no title context — with it, "Abstract" made the model write an abstract
+    if title and kind not in ("heading", "title"):
+        sys += f'\nThe paper being translated is titled "{title}".'
+    if KIND_HINT.get(kind):
+        sys += "\n" + KIND_HINT[kind]
+    if ocr:  # a scanned paper (pdf_parser marks it): fix plain OCR slips, and old terms need a nudge
+        sys += "\n" + OCR_HINT
+    msgs = [{"role": "system", "content": sys}]
+    if kind not in ("heading", "title"):
+        # worked examples: small models follow a demonstration far better than a written rule
+        for src, tgt in DEMOS:
+            msgs += [{"role": "user", "content": src}, {"role": "assistant", "content": tgt}]
+    return msgs + [{"role": "user", "content": text}]
+
+
+DEMOS = [
+    ("We train a Conformer encoder with contrastive learning and data augmentation, and the model is "
+     "evaluated by equal error rate (EER) on the VoxCeleb dataset under noisy conditions.",
+     "我們使用 contrastive learning 與 data augmentation 訓練一個 Conformer encoder，"
+     "並在雜訊環境下以 VoxCeleb 資料集上的 equal error rate (EER) 評估此模型。"),
+    # a term opening the sentence, "Full Name (ABBR)", and formula tokens kept in place
+    ("Beam search decoding (BSD) improves accuracy, while knowledge distillation reduces the cost of "
+     "large language models (LLMs) when ⟦91⟧ is larger than ⟦92⟧.",
+     "Beam search decoding (BSD) 能提升準確率，而 knowledge distillation 則能在 ⟦91⟧ 大於 ⟦92⟧ 時降低 "
+     "large language models (LLMs) 的成本。"),
+    # an example prompt quoted by the paper: translated, not answered (RWKV's appendix got essays on ravens)
+    ("Explain the following metaphor to a 10-year-old: Life is like a box of chocolates.",
+     "向一個 10 歲的孩子解釋以下比喻：人生就像一盒巧克力。"),
+]
+
+
+def fix_tokens(src: str, out: str) -> tuple[str, list[str]]:
+    """Keep only the expected number of each token and report omissions."""
+    remaining = Counter(TOKEN_RE.findall(src))
+
+    def consume(match: re.Match) -> str:
+        token = match.group(1)
+        if remaining[token] <= 0:
+            return ""
+        remaining[token] -= 1
+        return f"⟦{token}⟧"
+
+    # Some completions duplicate one of the two bracket shapes. Recover only
+    # IDs known from this source; ordinary bracketed numbers stay untouched.
+    return TOKEN_SHAPE_RE.sub(consume, out), list(remaining.elements())
+
+
+TOKEN_RE = re.compile(r"⟦(\d+)⟧")
+TOKEN_SHAPE_RE = re.compile(r"[⟦⟧]\s*(\d+)\s*[⟦⟧]")
+NOTE_RE = re.compile(r"^[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?=[A-Z])|(?<=[.!?])[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+SENTENCE_GAP_RE = re.compile(r"(?<=[.!?])\s+(?=(?:[A-Z]|⟦\d+⟧))")
+
+
+def _sentence_units(text: str) -> list[str]:
+    units = []
+    start = 0
+    for gap in SENTENCE_GAP_RE.finditer(text):
+        left = text[start:gap.start()]
+        if re.search(r"(?:\b[A-Z]|\bet al|\bvs|\bFig|\bEq|\bRef|\bSec)\.$", left, re.I):
+            continue
+        units.append(left)
+        start = gap.end()
+    units.append(text[start:])
+    return units
+
+
+async def stream_anchored(cfg: dict, text: str, kind: str, title: str, *, ocr: bool,
+                          split_sentences: bool = False) -> AsyncIterator[str]:
+    """Keep footnote anchors outside the model and retry dense math by sentence."""
+    start = 0
+    pieces = []
+    for note in NOTE_RE.finditer(text):
+        pieces.extend(((text[start:note.start()], False), (note.group(), True)))
+        start = note.end()
+    pieces.append((text[start:], False))
+    for piece, literal in pieces:
+        if literal:
+            yield piece
+            continue
+        units = _sentence_units(piece) if split_sentences else [piece]
+        if piece[:1].isspace():
+            yield " "
+        for i, unit in enumerate(units):
+            unit = unit.strip()
+            if not unit:
+                continue
+            if i:
+                yield " "
+            if TOKEN_RE.fullmatch(unit.rstrip(".!?")):
+                yield unit
+                continue
+            where = re.fullmatch(r"where\s+(⟦\d+⟧)(\.?)", unit, re.I)
+            if where and "中文" in cfg["target_lang"]:
+                yield f"其中 {where[1]}" + ("。" if where[2] else "")
+                continue
+            async for chunk in stream_translation(cfg, unit, kind, title, ocr=ocr):
+                yield chunk
+
+
+async def stream_translation(cfg: dict, text: str, kind: str = "paragraph", title: str = "",
+                             ocr: bool = False) -> AsyncIterator[str]:
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+    body = {
+        "model": cfg["model"],
+        "messages": build_messages(cfg, text, kind, title, ocr),
+        "temperature": cfg.get("temperature", 0.2),
+        "stream": True,
+        # a translation is never much longer than its source; stops run-away / invented output
+        # (a ⟦12⟧ token is 4 characters but several model tokens: formula-dense paragraphs get the difference)
+        "max_tokens": int(len(text) * 1.2) + 64 + 6 * len(TOKEN_RE.findall(text)),
+    }
+    extra = cfg.get("extra_body") or {}
+    if isinstance(extra, str):
+        extra = json.loads(extra) if extra.strip() else {}
+    body.update(extra)
+
+    tf = ThinkFilter()
+    timeout = httpx.Timeout(connect=10, read=float(cfg.get("timeout", 180)), write=30, pool=30)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", url, json=body, headers=headers) as r:
+            if r.status_code != 200:
+                msg = (await r.aread()).decode("utf-8", "replace")[:500]
+                raise RuntimeError(f"LLM HTTP {r.status_code}: {msg}")
+            async for line in r.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    delta = json.loads(data)["choices"][0].get("delta", {})
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
+                piece = delta.get("content") or ""  # ignore reasoning_content / reasoning fields
+                if piece:
+                    out = tf.feed(piece)
+                    if out:
+                        yield out
+    if not tf.inside and tf.buf:  # a trailing "<" held back in case it started a tag
+        yield tf.buf
+
+
+async def list_models(cfg: dict) -> list[str]:
+    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+    async with httpx.AsyncClient(timeout=8) as client:
+        r = await client.get(cfg["base_url"].rstrip("/") + "/models", headers=headers)
+        r.raise_for_status()
+        return sorted(m["id"] for m in r.json().get("data", []))

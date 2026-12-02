@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Paper Translator — one user's own copy on a shared Linux server. Run as yourself, never with sudo.
+#
+#   ptctl start     start your server if it is not running (prints SOCKET=<path> for the laptop launcher)
+#   ptctl stop      stop it
+#   ptctl restart   stop + start (loads a new version after `git pull` of the shared code)
+#   ptctl status    running or not, where your data is
+#   ptctl log       the last lines of your server log
+#
+# Your papers, translations and settings live in $PT_DATA (default ~/.paper_translator, mode 700).
+# The server listens only on $PT_DATA/app.sock (mode 600): other users of this machine cannot reach it,
+# unlike a 127.0.0.1 port. The laptop reaches it through `ssh -L 8765:<socket>` (client/connect.py).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+PY="${PT_PYTHON:-$ROOT/.venv/bin/python}"
+export PT_DATA="${PT_DATA:-$HOME/.paper_translator}"
+export PT_UDS="$PT_DATA/app.sock"
+export PT_WATCH=0          # the shared code changes for everyone at once: restart when it suits you
+PIDFILE="$PT_DATA/supervisor.pid"
+LOG="$PT_DATA/server.log"
+
+if [ "$(id -u)" = "0" ]; then
+  echo "請用自己的帳號執行，不要用 sudo / root：資料夾的權限就是用帳號在隔開每個人的論文。" >&2
+  exit 1
+fi
+if [ ! -x "$PY" ]; then
+  echo "找不到 $PY：共用程式還沒安裝，請先執行 $ROOT/deploy/install.sh（見 DEPLOY.md）" >&2
+  exit 1
+fi
+mkdir -p "$PT_DATA"
+chmod 700 "$PT_DATA"
+
+alive() {  # does the server answer on the socket?
+  "$PY" - "$PT_UDS" <<'EOF'
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(2)
+try:
+    s.connect(sys.argv[1]); s.sendall(b"GET /api/config HTTP/1.0\r\n\r\n")
+    sys.exit(0 if s.recv(12).startswith(b"HTTP/1.") else 1)
+except OSError:
+    sys.exit(1)
+EOF
+}
+
+supervisor_pid() {
+  [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null && cat "$PIDFILE"
+}
+
+start() {
+  if alive; then
+    echo "SOCKET=$PT_UDS"
+    return 0
+  fi
+  if pid="$(supervisor_pid)"; then  # supervisor up but the server not answering: start clean
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+  fi
+  cd "$ROOT"
+  # setsid + nohup: keeps running after the SSH session that started it ends
+  setsid nohup "$PY" "$ROOT/app.py" --no-browser >>"$LOG" 2>&1 </dev/null &
+  echo $! >"$PIDFILE"
+  for _ in $(seq 1 60); do
+    if alive; then
+      echo "SOCKET=$PT_UDS"
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "伺服器 30 秒內沒有啟動，最後的紀錄：" >&2
+  tail -n 20 "$LOG" >&2
+  return 1
+}
+
+stop() {
+  if pid="$(supervisor_pid)"; then
+    kill "$pid" 2>/dev/null || true  # the supervisor takes its server child with it
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+  fi
+  rm -f "$PIDFILE"
+  # a server left without its supervisor (killed by hand): it quits by itself within 2 s
+  for _ in $(seq 1 10); do alive || break; sleep 0.5; done
+}
+
+case "${1:-status}" in
+  start) start ;;
+  stop) stop; echo "stopped" ;;
+  restart) stop; start ;;
+  status)
+    if alive; then echo "running  SOCKET=$PT_UDS"; else echo "not running"; fi
+    echo "data: $PT_DATA   log: $LOG   code: $ROOT"
+    ;;
+  log) tail -n "${2:-50}" "$LOG" ;;
+  *) echo "用法：ptctl start|stop|restart|status|log" >&2; exit 2 ;;
+esac

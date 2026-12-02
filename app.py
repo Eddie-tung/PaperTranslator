@@ -1,0 +1,701 @@
+"""Local bilingual paper reader.  Run:  .venv\\Scripts\\python app.py   ->  http://127.0.0.1:8765"""
+from __future__ import annotations
+
+if __name__ == "__main__":  # developer copy: supervise a child server that restarts on .py saves
+    import dev_reload
+    dev_reload.maybe_supervise()  # returns only in the child / the share package
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import time
+import webbrowser
+from pathlib import Path
+
+import httpx
+import pymupdf
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from urllib.parse import quote
+
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import export_pdf
+import edits  # the reader's own crop fixes (✂)
+import folders  # the side bar's folder view
+import storage  # size limit of data/ (least recently opened papers go first)
+import open_pdf  # LLM backend helpers (SSH tunnel to the lab server)
+import rules
+import translator as tr
+import unread  # ☐ 讀完：未讀資料夾的論文歸類
+from pdf_parser import file_id, parse_pdf
+
+from paths import CONFIG as CONFIG_PATH, DATA, DOCS, ROOT
+DOCS.mkdir(parents=True, exist_ok=True)
+
+DEFAULT_CONFIG = {
+    # the lab server's Ollama through an SSH tunnel (open_pdf.open_tunnel). Local Ollama: http://localhost:11434/v1
+    "base_url": "http://localhost:11435/v1",
+    "lab_ssh": "",            # your own account on the lab server, e.g. yourname@server.example.com
+    "lab_remote_port": 11434,  # port of the Ollama on the server (another one if you run your own)
+    "api_key": "",
+    "model": "gemma3:12b",  # best Taiwan wording (~30 s/paragraph on Arc 130V); qwen2.5:7b ~14 s
+    "to_taiwan": True,      # OpenCC s2twp post-processing for 繁體 targets
+    "target_lang": "繁體中文（台灣用語）",
+    "field": "",
+    "glossary": "",
+    "temperature": 0.2,
+    "auto_translate": True,  # translate the whole paper after opening (on-screen paragraphs first)
+    "cjk_font": "noto-sans",  # reader font: noto-sans | noto-serif | wenkai | jhenghei
+    "concurrency": 3,  # lab GPU; set 1 for a laptop IPEX-LLM Ollama (parallel requests corrupt its output)
+    "extra_body": "",
+    "timeout": 180,
+    "paper_dirs": [],  # folders shown in the side bar (資料夾); PDFs under them open with one click
+    "daily_dir": "",  # folder of a daily paper recommender with history.json (header button 📬 每日推薦)
+    "unread_dir": "",  # 未讀資料夾：裡面的論文顯示「☐ 讀完」，按了就依 .unread.json 歸類（unread.py）
+    "category_dirs": ["anti-spoofing/papers"],  # 讀完時可改選的類別（相對未讀資料夾的上一層）的子資料夾
+    "storage_limit_mb": 1024,  # data/ over this: remove least recently opened papers down to half (translations stay)
+}
+SERVER_MODE = bool(os.environ.get("PT_UDS"))  # one user's copy on a shared server (DEPLOY.md)
+if SERVER_MODE:
+    # the server's own Ollama, shared by everyone; PT_LLM_URL when it listens elsewhere
+    DEFAULT_CONFIG.update(base_url=os.environ.get("PT_LLM_URL", "http://127.0.0.1:11434/v1"), concurrency=2,
+                          storage_limit_mb=int(os.environ.get("PT_STORAGE_MB", "4096")))
+
+app = FastAPI(title="Paper Translator")
+
+
+@app.middleware("http")
+async def no_cache_api(request, call_next):
+    """Translations, crops and settings change under the same URL: the browser must always ask again."""
+    resp = await call_next(request)
+    if request.url.path.startswith("/api/") and "cache-control" not in resp.headers:
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+cache = tr.Cache(DATA / "cache.sqlite")
+_docs: dict[str, dict] = {}
+_exports: dict[tuple, tuple] = {}  # (doc, mode) -> (translations signature, pdf bytes), oldest first
+_sem: asyncio.Semaphore | None = None
+_sem_size = 0
+
+
+# ---------------------------------------------------------------- config
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    return cfg
+
+
+def llm_slot() -> asyncio.Semaphore:
+    """Limits concurrent LLM requests — local models are slow when overloaded."""
+    global _sem, _sem_size
+    n = max(1, int(load_config().get("concurrency", 2)))
+    if _sem is None or n != _sem_size:
+        _sem, _sem_size = asyncio.Semaphore(n), n
+    return _sem
+
+
+@app.get("/api/config")
+def get_config():
+    return load_config()
+
+
+@app.post("/api/config")
+def set_config(cfg: dict):
+    merged = {**load_config(), **{k: v for k, v in cfg.items() if k in DEFAULT_CONFIG}}
+    CONFIG_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+    return merged
+
+
+@app.get("/api/models")
+async def models():
+    cfg = load_config()
+    try:  # "測試連線" right after filling in the lab account: open the SSH tunnel first
+        if not SERVER_MODE:  # on a shared server the Ollama is the admin's: never start one per user
+            await asyncio.to_thread(open_pdf.ensure_ollama, cfg)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    try:
+        return {"models": await tr.list_models(cfg)}
+    except Exception as e:
+        raise HTTPException(502, f"無法連到 LLM 伺服器：{e}")
+
+
+# ---------------------------------------------------------------- documents
+def _doc_dir(doc_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{12}", doc_id):
+        raise HTTPException(400, "bad doc id")
+    d = DOCS / doc_id
+    if not (d / "blocks.json").exists():
+        raise HTTPException(404, "document not found")
+    return d
+
+
+def get_doc(doc_id: str) -> dict:
+    if doc_id not in _docs:
+        p = _doc_dir(doc_id) / "blocks.json"
+        # the reader's own crop fixes (✂) go on top of every parse
+        _docs[doc_id] = edits.apply(_doc_dir(doc_id), json.loads(p.read_text(encoding="utf-8")))
+        # a re-parse renumbers the crops (p2_33.png can become another picture): the reader adds this to
+        # image URLs so the browser never shows a cached picture of the previous parse
+        _docs[doc_id]["rev"] = int(p.stat().st_mtime)
+    return _docs[doc_id]
+
+
+def ingest(data: bytes, name: str, source: str = "", path: str = "") -> dict:
+    """path: the file on this computer it came from (right-click menu / folder view), shown in the side bar"""
+    if not data.startswith(b"%PDF"):
+        raise HTTPException(400, "這不是 PDF 檔")
+    doc_id = file_id(data)
+    d = DOCS / doc_id
+    if not (d / "blocks.json").exists():
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "paper.pdf").write_bytes(data)
+        parse_pdf(d / "paper.pdf", d)
+        (d / "info.json").write_text(json.dumps(
+            {"name": name, "source": source, "added": time.time()}, ensure_ascii=False), encoding="utf-8")
+    if path:
+        folders.remember(Path(path), doc_id)
+    _docs.pop(doc_id, None)
+    storage.touch(d)
+    enforce_storage_limit(keep={doc_id})
+    return {"id": doc_id, "title": get_doc(doc_id)["title"]}
+
+
+def enforce_storage_limit(keep: set[str] = frozenset()):
+    """data/ over the size limit (⚙ 設定): drop the least recently opened papers down to half of it"""
+    removed = storage.prune(float(load_config().get("storage_limit_mb") or 0), keep)
+    for did in removed:
+        _docs.pop(did, None)
+        for k in [k for k in _exports if k[0] == did]:
+            _exports.pop(k)
+    if removed:
+        print(f"storage limit: removed {len(removed)} least recently opened papers (translations kept)", flush=True)
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...), source: str = Form(""), path: str = Form("")):
+    data = await file.read()
+    return await asyncio.to_thread(ingest, data, file.filename or "paper.pdf", source, path)
+
+
+# ---------------------------------------------------------------- folder view
+class PathReq(BaseModel):
+    path: str
+
+
+@app.get("/api/folders")
+async def list_folders():
+    return await asyncio.to_thread(folders.tree, load_config().get("paper_dirs") or [])
+
+
+@app.post("/api/open_path")
+async def open_path(req: PathReq):
+    p = Path(req.path)
+    if p.suffix.lower() != ".pdf" or not p.is_file():
+        raise HTTPException(404, f"找不到這個 PDF：{p}")
+    data = await asyncio.to_thread(p.read_bytes)
+    return await asyncio.to_thread(ingest, data, p.name, "", str(p))
+
+
+@app.get("/api/daily")
+async def daily(days: int = 14):
+    """📬 每日推薦: the papers a daily recommender (paper_digest) pushed, from <daily_dir>/history.json
+    ({date: [{title, year, url, bucket, file}]}). No folder / no history file: {"days": []} and the
+    button stays hidden."""
+    setting = (load_config().get("daily_dir") or "").strip()
+    root = Path(setting)
+    hist_file = root / "history.json"
+    if not setting or not hist_file.is_file():
+        return {"days": []}
+    try:
+        hist = json.loads(hist_file.read_text(encoding="utf-8"))
+    except ValueError:
+        return {"days": []}
+    library = {d.name for d in DOCS.iterdir() if (d / "blocks.json").exists()}
+
+    def item(p: dict) -> dict:
+        f = root / p["file"] if p.get("file") else None
+        path = str(f) if f and f.is_file() else ""
+        did = folders.doc_id_of(f, index) if path else None
+        return {"title": p.get("title", ""), "year": p.get("year"), "bucket": p.get("bucket", ""),
+                "url": p.get("url", ""), "path": path, "opened": bool(did and did in library)}
+
+    index = folders._load_index()
+    out = [{"date": day, "papers": [item(p) for p in hist[day]]} for day in sorted(hist, reverse=True)[:days]]
+    return {"days": out}
+
+
+@app.get("/api/docs/{doc_id}/unread")
+async def unread_status(doc_id: str):
+    c = load_config()
+    return await asyncio.to_thread(unread.status, c.get("unread_dir", ""), c.get("daily_dir", ""), doc_id,
+                                   c.get("category_dirs") or [])
+
+
+@app.post("/api/docs/{doc_id}/read")
+async def mark_read(doc_id: str, body: dict | None = None):
+    c = load_config()
+    try:
+        return await asyncio.to_thread(unread.mark_read, c.get("unread_dir", ""), c.get("daily_dir", ""), doc_id,
+                                       (body or {}).get("dest", ""), c.get("category_dirs") or [])
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:  # 例如 PDF 正被別的程式開著
+        raise HTTPException(409, f"搬不動這個檔案（可能正被其他程式開著）：{e}")
+
+
+@app.post("/api/shutdown")
+async def shutdown():
+    """⚙ 設定 → 關閉翻譯程式: started without a window (開啟翻譯程式.vbs, the right-click menu) there is
+    nothing to close otherwise. Exits right after answering."""
+    import os
+    import threading
+    threading.Timer(0.5, lambda: os._exit(0)).start()  # exit code 0: the supervisor stops too
+    return {"ok": True}
+
+
+RESTART_CODE = 3  # dev_reload.py starts a fresh server when the server exits with this code
+
+
+@app.get("/api/info")
+def info():
+    """What the ⋯ menu can offer: 重新啟動 needs a supervisor (dev_reload.py) to start the server again."""
+    import os
+    return {"restartable": bool(os.environ.get("PAPER_TRANSLATOR_SUPERVISOR")),
+            "remote": bool(os.environ.get("PT_UDS"))}
+
+
+@app.post("/api/restart")
+async def restart():
+    """⋯ → 重新啟動: load a new version of the code (after `git pull`) without touching the server by hand."""
+    import os
+    import threading
+    if not os.environ.get("PAPER_TRANSLATOR_SUPERVISOR"):
+        raise HTTPException(409, "這個伺服器不是由 app.py 的監督程序啟動的，無法自動重新啟動")
+    threading.Timer(0.5, lambda: os._exit(RESTART_CODE)).start()
+    return {"ok": True}
+
+
+@app.post("/api/pick_folder")
+async def pick_folder():
+    path = await asyncio.to_thread(folders.pick_folder)
+    # None: no folder dialog on this machine (a server without a screen) -> the page asks for the path
+    return {"path": path or "", "manual": path is None}
+
+
+class UrlReq(BaseModel):
+    url: str
+
+
+@app.post("/api/open_url")
+async def open_url(req: UrlReq):
+    url = req.url.strip()
+    m = re.match(r"https?://(?:www\.)?arxiv\.org/(?:abs|html|pdf)/([^?#]+?)(?:\.pdf)?/?$", url)
+    if m:  # arXiv abs / html page -> pdf
+        url = f"https://arxiv.org/pdf/{m.group(1)}"
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True,
+                                 headers={"User-Agent": "paper-translator/1.0"}) as client:
+        r = await client.get(url)
+    if r.status_code != 200:
+        raise HTTPException(502, f"下載失敗 HTTP {r.status_code}")
+    name = url.rstrip("/").split("/")[-1]
+    return await asyncio.to_thread(ingest, r.content, name, url)
+
+
+@app.get("/api/docs")
+def list_docs():
+    out = []
+    where = folders.paths_by_id()  # the file on disk each paper came from (when known)
+    for d in DOCS.iterdir():
+        if (d / "blocks.json").exists():
+            info = json.loads((d / "info.json").read_text(encoding="utf-8")) if (d / "info.json").exists() else {}
+            out.append({"id": d.name, "title": get_doc(d.name)["title"], "added": info.get("opened") or info.get("added", 0),
+                        "path": where.get(d.name, ""), "source": info.get("source", "")})
+    return sorted(out, key=lambda x: -x["added"])
+
+
+@app.delete("/api/docs/{doc_id}")
+def delete_doc(doc_id: str):
+    import shutil
+    shutil.rmtree(_doc_dir(doc_id))
+    _docs.pop(doc_id, None)
+    return {"ok": True}
+
+
+@app.get("/api/docs/{doc_id}")
+def doc(doc_id: str):
+    meta = get_doc(doc_id)
+    storage.touch(_doc_dir(doc_id))  # "least recently opened" goes first when the storage limit is hit
+    cfg = load_config()
+    blocks = []
+    # cache key -> every block with that text: two figures can share a caption word for word
+    # ("These are detection outputs using Whisper fine-tuned on Ft.Voc." twice), and both need it
+    keys: dict[str, list[int]] = {}
+    src = [dict(b) for b in meta["blocks"]]
+    rules.mark_references(src)
+    for b in src:
+        b["translate"] = rules.should_translate(b)
+        if b["translate"]:
+            keys.setdefault(tr.cache_key(cfg, key_text(meta, b)), []).append(b["id"])
+        blocks.append(b)
+    hits = cache.get_many(list(keys))
+    for k, v in hits.items():
+        for i in keys[k]:
+            b = blocks[i]
+            b["tr"] = tr.postprocess(cfg, v, b["text"], b["kind"])  # idempotent; fixes older cache entries
+    # not translated with the current settings: reuse the latest translation of the same text
+    # (other model / older prompt version) instead of translating the paper again
+    missing = {tr.latest_key(cfg, key_text(meta, blocks[ids[0]])): ids for k, ids in keys.items() if k not in hits}
+    # (a glossary change is not applied to these: re-translating old paragraphs isn't worth the time —
+    # the new terms apply to what gets translated from now on; ↻ re-translates a single paragraph)
+    for k, v in cache.get_many(list(missing), table="latest").items():
+        for i in missing[k]:
+            b = blocks[i]
+            b["tr"] = tr.postprocess(cfg, v, b["text"], b["kind"])
+            b["tr_old"] = True
+    return {**meta, "id": doc_id, "blocks": blocks}
+
+
+@app.get("/api/docs/{doc_id}/pdf")
+def doc_pdf(doc_id: str):
+    return FileResponse(_doc_dir(doc_id) / "paper.pdf", media_type="application/pdf")
+
+
+@app.get("/api/docs/{doc_id}/export")
+async def export_doc(doc_id: str, mode: str = "reader", inline: int = 0):
+    """inline=1: shown in the reader's 原版面 / 對照 view instead of downloaded"""
+    labels = {"reader": "雙語", "reader_tr": "中文", "translated": "中文原版面", "dual": "左右對照"}
+    if mode not in labels:
+        raise HTTPException(400, f"mode must be one of {list(labels)}")
+    d = _doc_dir(doc_id)
+    if not any("parts" in b for b in get_doc(doc_id)["blocks"]):  # parsed before positions were stored
+        await reparse(doc_id)
+    data = doc(doc_id)
+    blocks = [b for b in data["blocks"] if not b.get("hidden")]  # pictures the reader dropped (✂)
+    # a download needs the whole paper translated (the reader's preview may show what is done so far)
+    left = sum(1 for b in blocks if b.get("translate") and b.get("text") and not b.get("tr"))
+    if left and not inline:
+        raise HTTPException(409, f"還有 {left} 段沒翻譯，全部翻譯完才能匯出")
+    font = load_config().get("cjk_font", "noto-sans")  # same face the user reads with
+    # a PDF takes ~10 s to lay out: switching to 原版面 / 對照 again reuses it while no translation changed
+    sig = hashlib.sha1(json.dumps([font, [(b.get("id"), b.get("tr"), b.get("img")) for b in blocks]], ensure_ascii=False)
+                       .encode("utf-8")).hexdigest()
+    key = (doc_id, mode)
+    if _exports.get(key, (None,))[0] == sig:
+        pdf = _exports[key][1]
+    else:
+        if mode.startswith("reader"):
+            pdf = await asyncio.to_thread(export_pdf.export_reader, d, blocks, data["title"], mode == "reader_tr",
+                                          data.get("body_size", 10.0), font)
+        else:
+            pdf = await asyncio.to_thread(export_pdf.export, d / "paper.pdf", blocks, mode, font)
+        _exports.pop(key, None)
+        _exports[key] = (sig, pdf)
+        while len(_exports) > 6:  # a few MB each
+            _exports.pop(next(iter(_exports)))
+    info = json.loads((d / "info.json").read_text(encoding="utf-8")) if (d / "info.json").exists() else {}
+    stem = Path(info.get("name") or "paper").stem
+    name = f"{stem}_{labels[mode]}.pdf"
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}",
+                             "Cache-Control": "no-store"})  # translations keep arriving
+
+
+class ImageEdit(BaseModel):
+    box: list[float] | None = None  # new crop [x0, y0, x1, y1] in PDF points
+    delete: bool = False            # drop the picture (a duplicate, a wrong crop)
+    reset: bool = False             # back to the automatic crop
+
+
+def _picture(doc_id: str, block_id: int) -> dict:
+    blocks = get_doc(doc_id)["blocks"]
+    if not 0 <= block_id < len(blocks) or not blocks[block_id].get("box"):
+        raise HTTPException(404, "這個區塊不是圖片")
+    return blocks[block_id]
+
+
+@app.get("/api/docs/{doc_id}/source/{block_id}")
+async def block_source(doc_id: str, block_id: int, part: int = 0):
+    """One piece of a text block as it looks in the PDF (a paragraph broken over columns / pages has
+    several), for the reader's 原文截圖 popup: sharp enough to be shown large."""
+    blocks = get_doc(doc_id)["blocks"]
+    if not 0 <= block_id < len(blocks) or not 0 <= part < len(blocks[block_id].get("parts") or []):
+        raise HTTPException(404, "沒有這個段落")
+    pno, x0, y0, x1, y1 = blocks[block_id]["parts"][part][:5]
+
+    def render() -> bytes:
+        with pymupdf.open(_doc_dir(doc_id) / "paper.pdf") as pdf:
+            pg = pdf[pno]
+            clip = pymupdf.Rect(x0 - 4, y0 - 3, x1 + 4, y1 + 3) & pg.rect
+            return pg.get_pixmap(clip=clip, dpi=220).tobytes("png")
+    return Response(await asyncio.to_thread(render), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/docs/{doc_id}/clip/{page}")
+async def page_clip(doc_id: str, page: int, x0: float, y0: float, x1: float, y1: float):
+    """Any area of a page (PDF points), for the 原文截圖 popup: a paragraph together with the equations
+    it runs through and the text that continues after them, as one picture of the original layout."""
+    def render() -> bytes:
+        with pymupdf.open(_doc_dir(doc_id) / "paper.pdf") as pdf:
+            if not 0 <= page < len(pdf):
+                raise HTTPException(404, "沒有這一頁")
+            pg = pdf[page]
+            clip = pymupdf.Rect(x0 - 4, y0 - 3, x1 + 4, y1 + 3) & pg.rect
+            if clip.is_empty:
+                raise HTTPException(400, "範圍不在頁面上")
+            return pg.get_pixmap(clip=clip, dpi=220).tobytes("png")
+    return Response(await asyncio.to_thread(render), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/docs/{doc_id}/zoom/{block_id}")
+async def picture_zoom(doc_id: str, block_id: int):
+    """A figure / table rendered again from the PDF for the reader's 點圖放大 view: ~2400 px wide (vector
+    figures stay sharp when zoomed in), but at most 600 dpi so a small picture doesn't become huge."""
+    pno, x0, y0, x1, y1 = _picture(doc_id, block_id)["box"][:5]
+
+    def render() -> bytes:
+        with pymupdf.open(_doc_dir(doc_id) / "paper.pdf") as pdf:
+            pg = pdf[pno]
+            clip = pymupdf.Rect(x0, y0, x1, y1) & pg.rect
+            dpi = max(150, min(600, round(2400 / max(clip.width, 1) * 72)))
+            return pg.get_pixmap(clip=clip, dpi=dpi).tobytes("png")
+    return Response(await asyncio.to_thread(render), media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.get("/api/docs/{doc_id}/region/{block_id}")
+async def picture_region(doc_id: str, block_id: int):
+    """The page around a picture, for the ✂ editor; X-Region / X-Box: shown area and current crop (pt)."""
+    b = _picture(doc_id, block_id)
+    auto, box = b.get("auto_box") or b["box"], b["box"]
+    around = [min(auto[1], box[1]), min(auto[2], box[2]), max(auto[3], box[3]), max(auto[4], box[4])]
+    png, shown = await asyncio.to_thread(edits.region, _doc_dir(doc_id), box[0], around)
+    return Response(png, media_type="image/png", headers={
+        "X-Region": json.dumps(shown), "X-Box": json.dumps(box[1:]), "Cache-Control": "no-store"})
+
+
+@app.post("/api/docs/{doc_id}/image/{block_id}")
+async def edit_picture(doc_id: str, block_id: int, req: ImageEdit):
+    b = _picture(doc_id, block_id)
+    try:
+        await asyncio.to_thread(edits.save, _doc_dir(doc_id), b, req.box, req.delete, req.reset)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _docs.pop(doc_id, None)  # reload with the edit applied
+    for k in [k for k in _exports if k[0] == doc_id]:
+        _exports.pop(k)
+    return get_doc(doc_id)["blocks"][block_id]
+
+
+@app.post("/api/docs/{doc_id}/reparse")
+async def reparse(doc_id: str):
+    d = _doc_dir(doc_id)
+    old = json.loads((d / "blocks.json").read_text(encoding="utf-8")) if (d / "blocks.json").exists() else None
+    await asyncio.to_thread(parse_pdf, d / "paper.pdf", d)
+    _docs.pop(doc_id, None)
+    if old:  # formulas cut differently now: carry the translations over instead of translating again
+        import tr_migrate
+        new = json.loads((d / "blocks.json").read_text(encoding="utf-8"))
+        rules.mark_references(new["blocks"])
+        await asyncio.to_thread(tr_migrate.migrate, old, new, load_config(), cache, key_text, rules.should_translate)
+    for k in [k for k in _exports if k[0] == doc_id]:  # same translations, new layout
+        _exports.pop(k)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- translation
+class TrReq(BaseModel):
+    doc_id: str
+    block_id: int
+    force: bool = False
+
+
+def _sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def source_text(b: dict) -> str:
+    """What the LLM translates: the text with inline formulas as ⟦n⟧ tokens when the block has them."""
+    return b.get("mtext") or b["text"]
+
+
+def kept_terms(doc_id: str, src: str) -> list[str]:
+    """Words of `src` that this paper's translations so far left in English 3+ times (cepstrum, quefrency)"""
+    done = " ".join(x.get("tr", "") for x in doc(doc_id)["blocks"] if not x.get("tr_old")).lower()
+    words = dict.fromkeys(re.findall(r"[A-Za-z][A-Za-z-]{3,}", src))
+    return [w for w in words if len(re.findall(rf"(?<![a-z]){re.escape(w.lower())}", done)) >= 3]
+
+
+def key_text(meta: dict, b: dict) -> str:
+    """What the translation cache is keyed on: a scanned paper's blocks are translated with an OCR hint,
+    so their entries are kept apart from translations made without it"""
+    return ("ocr|" if meta.get("scanned") else "") + source_text(b)
+
+
+@app.post("/api/translate")
+async def translate(req: TrReq):
+    meta = get_doc(req.doc_id)
+    if not 0 <= req.block_id < len(meta["blocks"]):
+        raise HTTPException(404, "no such block")
+    b = meta["blocks"][req.block_id]
+    cfg = load_config()
+    src = source_text(b)
+    key, lkey = tr.cache_key(cfg, key_text(meta, b)), tr.latest_key(cfg, key_text(meta, b))
+
+    async def gen():
+        if not req.force:
+            hit = cache.get_many([key]).get(key) or cache.get_many([lkey], table="latest").get(lkey)
+            if hit:
+                yield _sse({"done": True, "text": tr.postprocess(cfg, hit, b["text"], b["kind"]), "cached": True})
+                return
+        full, missing, lost = "", [], []
+        try:
+            async with llm_slot():
+                # a second try when formula tokens went missing or a name (AASIST, RQ1) was translated;
+                # on that try the lost names travel as ⟦n⟧ tokens, which the model copies through
+                run_src, mapping = src, {}
+                if meta.get("scanned") and b["kind"] in ("heading", "title"):
+                    # an old paper's own terms ("Cepstrum Pitch Determination"): a heading has no worked
+                    # examples, so the model translates every word. Words its body translations keep in
+                    # English go through as tokens, like names
+                    run_src, mapping = tr.mask_names(src, kept_terms(req.doc_id, src))
+                for attempt in range(2):
+                    if attempt:
+                        yield _sse({"reset": True})
+                        run_src, mapping = tr.mask_names(src, lost)
+                    yield _sse({"start": True})
+                    full = ""
+                    split_sentences = (b["kind"] == "paragraph"
+                                       and (attempt > 0 or len(tr.TOKEN_RE.findall(run_src)) >= 5))
+                    async for piece in tr.stream_anchored(cfg, run_src, b["kind"], meta.get("title", ""),
+                                                         ocr=bool(meta.get("scanned")),
+                                                         split_sentences=split_sentences):
+                        full += piece
+                        yield _sse({"t": piece})
+                    full, missing = tr.fix_tokens(run_src, full)
+                    missing = [m for m in missing if m not in mapping]
+                    full = tr.unmask(full, mapping)
+                    lost = tr.missing_names(src, full)  # src: formulas already ⟦n⟧ tokens
+                    if not missing and not lost:
+                        break
+        except Exception as e:
+            yield _sse({"error": f"{type(e).__name__}: {e}"})
+            return
+        if lost and not tr.TOKEN_RE.search(src) and b["kind"] == "heading" and tr.only_names(b["text"]):
+            full = b["text"]  # "3. AASIST": nothing to translate, and the model keeps renaming it
+        full = tr.postprocess(cfg, full, b["text"], b["kind"])
+        full, missing = tr.fix_tokens(src, full)
+        if missing:
+            yield _sse({"error": "翻譯遺漏行內公式，無法確認公式位置"})
+            return
+        if full:
+            cache.put(key, full, lkey)
+        yield _sse({"done": True, "text": full})
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------------------------------------------------------------- one reader tab
+# Open reader pages subscribe here; "show this paper" goes to the most recently active page instead of
+# opening yet another browser tab (used by the right-click launcher).
+_clients: list[dict] = []  # {"q": asyncio.Queue, "seen": last activity time}
+
+
+@app.get("/api/events")
+async def events():
+    import uuid
+    client = {"id": uuid.uuid4().hex[:12], "q": asyncio.Queue(), "seen": time.time()}
+    _clients.append(client)
+
+    async def gen():
+        try:
+            yield "retry: 3000\n\n"
+            yield _sse({"hello": client["id"]})
+            while True:
+                try:
+                    msg = await asyncio.wait_for(client["q"].get(), timeout=25)
+                    yield _sse(msg)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+        finally:
+            if client in _clients:
+                _clients.remove(client)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+class ShowReq(BaseModel):
+    doc_id: str
+
+
+class ActiveReq(BaseModel):
+    client: str
+
+
+@app.post("/api/active")
+async def mark_active(req: ActiveReq):
+    """A reader page got focus: it becomes the one that receives the next "show"."""
+    for c in _clients:
+        if c["id"] == req.client:
+            c["seen"] = time.time()
+    return {"ok": True}
+
+
+@app.post("/api/show")
+async def show(req: ShowReq):
+    _doc_dir(req.doc_id)
+    if not _clients:
+        return {"delivered": 0}
+    target = max(_clients, key=lambda c: c["seen"])
+    await target["q"].put({"show": req.doc_id})
+    return {"delivered": 1}
+
+
+# ---------------------------------------------------------------- static
+@app.middleware("http")
+async def no_stale_ui(request, call_next):
+    """The reader's html/js/css change with every update — never let the browser serve an old copy."""
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+app.mount("/files", StaticFiles(directory=DOCS), name="files")
+app.mount("/", StaticFiles(directory=ROOT / "static", html=True), name="static")
+
+if __name__ == "__main__":
+    import os
+    import sys
+    port = int(os.environ.get("PT_PORT") or 8765)
+    uds = os.environ.get("PT_UDS")  # server mode: a Unix socket in the user's own 700 directory (DEPLOY.md)
+    enforce_storage_limit()  # also on start: the limit may have been lowered in ⚙ 設定
+    if "--no-browser" not in sys.argv and not uds:
+        import threading
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    if uds:
+        # only this account may connect: other users of the server can reach any 127.0.0.1 port, but not
+        # a socket file with mode 600 inside a 700 directory. The socket is made here: uvicorn's own uds=
+        # sets it to 666 after binding.
+        import socket as _socket
+        os.umask(0o077)
+        if os.path.exists(uds):
+            os.remove(uds)  # left behind by a crash
+        sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        sock.bind(uds)
+        os.chmod(uds, 0o600)
+        uvicorn.run(app, fd=sock.fileno(), log_level="warning")
+    else:
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

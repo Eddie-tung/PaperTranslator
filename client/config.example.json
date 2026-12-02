@@ -1,0 +1,5 @@
+{
+  "host": "yourname@server.example.edu",
+  "remote_dir": "/path/shared/paper_translator",
+  "ssh_options": []
+}

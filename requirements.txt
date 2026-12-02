@@ -1,0 +1,15 @@
+pymupdf>=1.24
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx>=0.27
+python-multipart>=0.0.9
+opencc-python-reimplemented>=0.1.7
+
+onnxruntime>=1.17
+numpy
+
+# Layout detection runs the ONNX export of DocLayout-YOLO: models/doclayout_yolo_docstructbench_imgsz1024.onnx
+# (no PyTorch needed). To re-export it from the original weights (huggingface: juliozhao/DocLayout-YOLO-DocStructBench):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   pip install doclayout-yolo onnx onnxscript
+#   python -c "from doclayout_yolo import YOLOv10; YOLOv10('models/doclayout_yolo_docstructbench_imgsz1024.pt').export(format='onnx', imgsz=1024)"

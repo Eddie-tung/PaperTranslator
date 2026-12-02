@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper 雙語閱讀</title>
+<link rel="stylesheet" href="style.css?v=24">
+</head>
+<body class="mode-bi">
+<header id="bar">
+  <button id="toggleSide" title="論文庫">☰</button>
+  <span class="brand">Paper 雙語閱讀</span>
+  <label class="btn primary" title="開啟本機 PDF（也可以直接拖進視窗）">
+    開啟 PDF<input type="file" id="fileInput" accept="application/pdf" hidden>
+  </label>
+  <form id="urlForm">
+    <input id="urlInput" type="url" placeholder="貼上 PDF 或 arXiv 連結…">
+  </form>
+  <div class="seg" id="modeSeg">
+    <button data-mode="bi" class="on">雙語</button><button data-mode="orig">原文</button><button data-mode="tr">譯文</button><button data-mode="layout" title="中文譯文排回論文原本的版面（再按一次更新）">原版面</button><button data-mode="dual" title="左邊原文、右邊中文原版面（再按一次更新）">對照</button>
+  </div>
+  <button id="allBtn" class="btn" title="暫停 / 繼續背景翻譯整篇（畫面上的段落一律會翻）">全部翻譯</button>
+  <button id="redoAllBtn" class="btn ghost" title="整篇用目前的設定重新翻譯（不用快取）" hidden>↻ 整篇重翻</button>
+  <span id="progress"></span>
+  <span class="spacer"></span>
+  <details id="dailyMenu" class="menu" hidden>
+    <summary class="btn" title="每天推播的論文，點一下就開">📬<span class="lbl"> 每日推薦</span></summary>
+    <div class="menu-list daily-list" id="dailyList"></div>
+  </details>
+  <button id="readBtn" class="btn" title="讀完，搬到它該放的資料夾" hidden>☐<span class="lbl"> 讀完</span></button>
+  <a id="pdfLink" class="btn ghost" target="_blank" hidden>原始 PDF</a>
+  <details id="exportMenu" class="menu" hidden>
+    <summary class="btn">匯出 PDF</summary>
+    <div class="menu-list">
+      <a data-mode="reader">雙語（同網頁排版）</a>
+      <a data-mode="reader_tr">只有譯文（同網頁排版）</a>
+      <a data-mode="translated">中文版（保留論文原版面）</a>
+      <a data-mode="dual">左右對照（原文｜中文原版面）</a>
+    </div>
+  </details>
+  <details id="connMenu" class="menu">
+    <summary class="btn ghost" title="SSH 斷線、或伺服器更新了新版本時用">⟳<span class="lbl"> 連線</span></summary>
+    <div class="menu-list">
+      <a data-act="reconnect" id="reconnectItem" hidden>重新連線（SSH 斷掉時）</a>
+      <a data-act="restart">重新啟動伺服器（載入新版本）</a>
+    </div>
+  </details>
+  <button id="themeBtn" class="btn ghost" title="切換深淺色">◐</button>
+  <button id="settingsBtn" class="btn ghost" title="設定">⚙</button>
+  <details id="moreMenu" class="menu" hidden>
+    <summary class="btn ghost" title="放不下的按鈕">⋯</summary>
+    <div class="menu-list more-list" id="moreList"></div>
+  </details>
+</header>
+
+<aside id="side">
+  <div class="side-tabs" id="sideTabs">
+    <button data-tab="folders" class="on">資料夾</button><button data-tab="recent">最近開啟</button>
+  </div>
+  <div id="folderPane">
+    <div id="folderTree"></div>
+    <div class="side-foot">
+      <button id="addFolderBtn" class="linkish" title="用系統的資料夾視窗選（伺服器上沒有視窗時改成輸入路徑）">＋ 加入資料夾</button>
+      <button id="rescanBtn" class="linkish" title="資料夾裡新增 / 改名的 PDF">↻ 重新整理</button>
+    </div>
+  </div>
+  <ul id="library" hidden></ul>
+</aside>
+
+<main id="main">
+  <div id="welcome">
+    <h1>把 PDF 拖進來開始閱讀</h1>
+    <p>論文會被切成段落，原文下方即時顯示本機 LLM 的翻譯；圖、表、公式以原圖保留。</p>
+    <p class="muted">只會翻譯捲動到附近的段落，按「全部翻譯」可整篇翻完。翻譯結果會快取，下次開啟不用再等。</p>
+  </div>
+  <article id="paper" hidden></article>
+</main>
+<div id="pdfView" hidden>
+  <div id="pdfBar">
+    <b id="pdfTitle"></b><span id="pdfNote"></span><span class="spacer"></span>
+    <span id="pdfActions">
+      <button type="button" id="pdfAllBtn" class="btn ghost" hidden>全部翻譯</button>
+      <button type="button" id="pdfDownload" class="btn primary">下載 PDF</button>
+      <button type="button" id="pdfClose" class="btn ghost" title="回到網頁閱讀">關閉預覽</button>
+    </span>
+  </div>
+  <iframe id="pdfFrame" title="匯出預覽"></iframe>
+</div>
+
+<dialog id="cropper">
+  <div class="crop-head"><b>調整圖片範圍</b> <small>拖曳邊框或四角調整大小，拖曳中間移動；外圍是原始頁面，可以把被切掉的部分拉回來</small></div>
+  <div class="crop-stage" id="cropStage"><img id="cropImg" alt="頁面">
+    <div id="cropRect"><i data-h="nw"></i><i data-h="n"></i><i data-h="ne"></i><i data-h="e"></i><i data-h="se"></i><i data-h="s"></i><i data-h="sw"></i><i data-h="w"></i></div>
+  </div>
+  <div class="actions">
+    <button type="button" id="cropDelete" class="btn ghost quit" title="重複或截錯的圖：不顯示也不匯出（之後可以還原）">刪除這張圖</button>
+    <button type="button" id="cropReset" class="btn ghost" title="回到程式自動截的範圍">還原自動裁切</button>
+    <span class="spacer"></span>
+    <button type="button" id="cropCancel" class="btn ghost">取消</button>
+    <button type="button" id="cropSave" class="btn primary">儲存</button>
+  </div>
+</dialog>
+
+<div id="drop" hidden><div>放開以開啟 PDF</div></div>
+<div id="toast" hidden></div>
+<div id="connBar" hidden><span id="connMsg"></span><button type="button" id="connRetry" class="btn">重新連線</button></div>
+
+<dialog id="srcView" class="src-view">
+  <div class="src-head"><b>原文截圖</b><span id="srcWhere" class="muted"></span><span class="spacer"></span>
+    <button type="button" class="btn ghost" id="srcClose" title="關閉（Esc）">✕</button></div>
+  <div id="srcBody"></div>
+  <div id="srcTr" class="src-tr"></div>
+</dialog>
+
+<dialog id="zoomView" class="zoom-view">
+  <div class="src-head"><b id="zoomTitle">圖片</b><span id="zoomHint" class="muted">　點圖片放大 / 縮回</span><span class="spacer"></span>
+    <button type="button" class="btn ghost" id="zoomClose" title="關閉（Esc）">✕</button></div>
+  <div id="zoomBody"><img id="zoomImg" alt=""></div>
+</dialog>
+
+<dialog id="settings">
+  <form method="dialog" id="settingsForm">
+    <h2>翻譯設定</h2>
+    <label>API Base URL <small><code>http://localhost:11435/v1</code> = 透過 SSH 用實驗室伺服器；<code>http://localhost:11434/v1</code> = 本機 Ollama</small>
+      <input name="base_url" required placeholder="http://localhost:11435/v1"></label>
+    <div class="grid2">
+      <label>伺服器 SSH 帳號 <small>帳號@位址，需先設好金鑰登入</small>
+        <input name="lab_ssh" placeholder="yourname@server.example.com" autocomplete="off"></label>
+      <label>伺服器上 Ollama 的 port <small>共用實驗室的就填 11434</small>
+        <input name="lab_remote_port" type="number" min="1" max="65535"></label>
+    </div>
+    <label>API Key <small>本機模型通常留空</small>
+      <input name="api_key" type="password" autocomplete="off"></label>
+    <label>模型
+      <span class="row"><input name="model" list="modelList" required><button type="button" id="testBtn" class="btn">測試連線</button></span>
+      <datalist id="modelList"></datalist>
+      <small id="testMsg"></small></label>
+    <label>目標語言 <input name="target_lang" required></label>
+    <label>論文領域 <small>選填，例如 speech anti-spoofing、computer vision</small><input name="field"></label>
+    <label>術語表 <small>每行一個，例如 <code>spoofing = 偽造</code></small>
+      <textarea name="glossary" rows="4" placeholder="countermeasure = 反偽造措施&#10;attack success rate = 攻擊成功率"></textarea></label>
+    <label>閱讀字體
+      <select name="cjk_font">
+        <option value="noto-sans">思源黑體（Noto Sans TC）</option>
+        <option value="noto-serif">思源宋體（Noto Serif TC）</option>
+        <option value="wenkai">霞鶩文楷（LXGW WenKai TC）</option>
+        <option value="jhenghei">微軟正黑體</option>
+      </select></label>
+    <label class="check"><input type="checkbox" name="auto_translate"> 開啟論文後自動翻譯全文 <small>畫面上的段落優先，其餘依序在背景翻譯</small></label>
+    <div class="grid2">
+      <label>同時翻譯段落數 <input name="concurrency" type="number" min="1" max="16"></label>
+      <label>Temperature <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
+    </div>
+    <label>每日推薦資料夾 <small>每日論文推播下載的地方（裡面有 history.json），上方會出現「📬 每日推薦」</small>
+      <input name="daily_dir" placeholder="C:\…\每日推薦論文" autocomplete="off"></label>
+    <label>未讀資料夾 <small>裡面的論文上方會出現「☐ 讀完」，按了就搬到它該放的資料夾（依資料夾裡的 .unread.json）</small>
+      <input name="unread_dir" placeholder="C:\…\unread" autocomplete="off"></label>
+    <label>論文存放上限（MB） <small>超過時刪掉最久沒開的論文到剩一半；譯文會保留，再開不用重翻。0 = 不限制</small>
+      <input name="storage_limit_mb" type="number" min="0" step="128"></label>
+    <label>額外請求參數 (JSON) <small>例如 Qwen3 關閉思考：<code>{"reasoning_effort": "none"}</code></small>
+      <input name="extra_body" placeholder='{}'></label>
+    <p class="muted">換模型 / 語言 / 術語表後，舊譯文仍保留在快取，只是這組設定下會重新翻譯。</p>
+    <div class="actions"><button type="button" id="quitBtn" class="btn ghost quit" title="結束背景執行的翻譯程式（譯文都已存好）">關閉翻譯程式</button><span class="spacer"></span><button value="cancel" formnovalidate class="btn ghost">取消</button><button value="save" class="btn primary">儲存</button></div>
+  </form>
+</dialog>
+
+<script src="app.js?v=29"></script>
+</body>
+</html>

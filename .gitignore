@@ -1,0 +1,19 @@
+# everything a user creates: papers, translations, settings, caches, logs
+data/
+client/config.json
+client/connect.log
+
+# environments and build output
+.venv/
+python/
+dist/
+__pycache__/
+*.pyc
+
+# the PyTorch weights are only needed to re-export the ONNX model (see requirements.txt)
+models/*.pt
+
+# local comparison runs (contain paper PDFs)
+PDF-comparison-*/
+Original-layout-export-validation/
+GRPO-page-2-preview.html
