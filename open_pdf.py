@@ -5,6 +5,7 @@ sends the PDF to the server, then opens it in the browser. Errors pop up as a me
 (pythonw has no console)."""
 import ctypes
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -75,20 +76,26 @@ def open_app_window(url: str):
     browser = _app_browser() if _config().get("app_window", True) else None
     if browser:
         try:
+            before = set(_reader_windows())
             subprocess.Popen([*browser, f"--app={url}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              creationflags=NO_WINDOW if browser[0] != "open" else 0)
+            if sys.platform == "win32":  # give the new window our taskbar identity once its page is up
+                for _ in range(40):
+                    if set(_reader_windows()) - before:
+                        break
+                    time.sleep(0.25)
+                tag_reader_windows()
             return
         except OSError:
             pass
     webbrowser.open(url)
 
 
-def focus_reader_window():
-    """Bring the reader window to the front (restored if minimized) after a paper was sent to it: the page
-    cannot raise itself. Windows only; the launcher was started by the user's click / drop, so Windows
-    lets it hand the foreground over."""
+def _reader_windows() -> list:
+    """Top-level windows showing the reader (Windows), front to back. Its title: "<paper> — Paper 雙語閱讀",
+    "Paper 雙語閱讀", or "● 已開啟新的論文" while it flashes."""
     if sys.platform != "win32":
-        return
+        return []
     from ctypes import wintypes
     user32 = ctypes.windll.user32
     found = []
@@ -99,12 +106,88 @@ def focus_reader_window():
         if n and user32.IsWindowVisible(hwnd):
             buf = ctypes.create_unicode_buffer(n + 1)
             user32.GetWindowTextW(hwnd, buf, n + 1)
-            # the page's title: "<paper> — Paper 雙語閱讀", or "● 已開啟新的論文" while it flashes
-            if "Paper 雙語閱讀" in buf.value or "已開啟新的論文" in buf.value:
+            t = buf.value
+            # an ordinary browser window with the reader as its current tab ends in " - Microsoft Edge":
+            # that one is the user's browser, never ours to retitle in the taskbar
+            if ("Paper 雙語閱讀" in t or "已開啟新的論文" in t) and not re.search(
+                    r"Microsoft​? Edge|Google Chrome|Chromium$", t):
                 found.append(hwnd)
         return True
 
     user32.EnumWindows(each, 0)
+    return found
+
+
+APP_ID = "PaperTranslator.Reader"
+
+
+def relaunch_command() -> str:
+    """What a pinned taskbar button runs: this launcher without arguments (starts the server if needed,
+    then opens or focuses the reader window) — with pythonw / PaperTranslator.exe, so no console shows."""
+    # the project's own Python (share package: python\, developer copy: .venv), not whichever one ran this
+    dirs = [ROOT / "python", ROOT / ".venv" / "Scripts", Path(sys.executable).parent]
+    py = next((d / n for d in dirs for n in ("PaperTranslator.exe", "pythonw.exe") if (d / n).is_file()),
+              Path(sys.executable))
+    return f'"{py}" "{ROOT / "open_pdf.py"}"'
+
+
+def tag_reader_windows():
+    """Give the reader's app windows one taskbar identity of their own (AppUserModelID) plus a relaunch
+    command. The browser marks them as its own app; ours instead means: every reader window groups under
+    one taskbar button, and pinning it pins this launcher (server started first), with the app icon.
+    Windows only; a window that refuses is left as it is."""
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("d1", wintypes.DWORD), ("d2", wintypes.WORD), ("d3", wintypes.WORD), ("d4", ctypes.c_ubyte * 8)]
+
+    class PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+    class PROPVARIANT(ctypes.Structure):  # only the VT_LPWSTR / VT_EMPTY cases are used
+        _fields_ = [("vt", wintypes.USHORT), ("r1", wintypes.USHORT), ("r2", wintypes.USHORT),
+                    ("r3", wintypes.USHORT), ("val", ctypes.c_void_p), ("pad", ctypes.c_void_p)]
+
+    def guid(s: str) -> GUID:
+        g = GUID()
+        ctypes.windll.ole32.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g))
+        return g
+
+    iid_store = guid("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")  # IPropertyStore
+    fmtid = "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"  # PKEY_AppUserModel_*
+    icon = str(ROOT / "app.ico")
+    props = [(2, relaunch_command()), (3, icon), (4, "Paper 雙語閱讀"), (5, APP_ID)]  # relaunch first, ID last
+    HRESULT = ctypes.c_long
+    set_value = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))
+    simple = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p)
+    shell32 = ctypes.windll.shell32
+    shell32.SHGetPropertyStoreForWindow.argtypes = [wintypes.HWND, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+    ctypes.windll.ole32.CoInitialize(None)
+    for hwnd in _reader_windows():
+        store = ctypes.c_void_p()
+        if shell32.SHGetPropertyStoreForWindow(hwnd, ctypes.byref(iid_store), ctypes.byref(store)) or not store:
+            continue
+        vtbl = ctypes.cast(ctypes.cast(store, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+        for pid, text in props:
+            buf = ctypes.create_unicode_buffer(text)  # kept alive until SetValue returns
+            pv = PROPVARIANT(31, 0, 0, 0, ctypes.cast(buf, ctypes.c_void_p), None)  # VT_LPWSTR
+            set_value(vtbl[6])(store, ctypes.byref(PROPERTYKEY(guid(fmtid), pid)), ctypes.byref(pv))
+        simple(vtbl[7])(store)  # Commit
+        simple(vtbl[2])(store)  # Release
+
+
+def focus_reader_window():
+    """Bring the reader window to the front (restored if minimized) after a paper was sent to it: the page
+    cannot raise itself. Windows only; the launcher was started by the user's click, so Windows lets it
+    hand the foreground over."""
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = _reader_windows()
+    tag_reader_windows()  # also windows opened before (an older launcher, a reload)
     for hwnd in found[:1]:  # EnumWindows goes front to back: the most recent one
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
