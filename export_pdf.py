@@ -354,6 +354,7 @@ def _overlap_ratio(inner: pymupdf.Rect, outer: pymupdf.Rect) -> float:
 ANCHOR_KINDS = ("figure", "table", "caption", "heading", "title", "author", "footnote")
 MIN_GAP_RATIO = 0.4  # a stretch that does not fit first squeezes its gaps down to 40 % ...
 MIN_FONT_SCALE = 0.6  # ... then shrinks all its paragraphs by one common factor
+MIN_TAIL_LINES = 3  # fewer lines than this at a column's foot: move the paragraph on if there is room
 PARA_GAP_LINES = 2.0  # gap between two translated paragraphs, in Chinese lines, as far as there is room
 
 
@@ -399,7 +400,13 @@ def _drawn(page: pymupdf.Page) -> list[pymupdf.Rect]:
     except Exception:
         return []
     pa = page.rect.get_area()
-    return [pymupdf.Rect(d["rect"]) for d in drawings if pymupdf.Rect(d["rect"]).get_area() < pa * 0.5]
+    out = [pymupdf.Rect(d["rect"]) for d in drawings if pymupdf.Rect(d["rect"]).get_area() < pa * 0.5]
+    try:  # older TeX output draws rules (the footnote separator) as a 1x1 image stretched into a line
+        out += [pymupdf.Rect(i["bbox"]) for i in page.get_image_info()
+                if pymupdf.Rect(i["bbox"]).get_area() < pa * 0.5]
+    except Exception:
+        pass
+    return out
 
 
 def _inside(r: pymupdf.Rect, o: pymupdf.Rect) -> bool:  # also for zero-height rects (rules)
@@ -471,6 +478,7 @@ def _layout(seg: list[dict], limit: float, probe: _Probe, scale: float = 1.0) ->
 def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     """Final y of every item of the stretch (it["y"], English-top equivalent) and the font scale used."""
     over, heights = _layout(seg, limit, probe)
+    room = -over  # spare height with the paper's own gaps, before anything is widened or squeezed
     gaps = [max(0.0, b["rect"].y0 - a["rect"].y1) for a, b in zip(seg, seg[1:])]
     body = next((it["size"] for it in seg if it["type"] == "text"), 9.0)
     floors = [max(g * MIN_GAP_RATIO, min(g, 0.3 * body)) for g in gaps]
@@ -480,8 +488,10 @@ def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     want = [max(g, PARA_GAP_LINES * line) if a["type"] == b["type"] == "text" and a["block"] is not b["block"]
             else g for g, a, b in zip(gaps, seg, seg[1:])]
     extra = sum(w - g for w, g in zip(want, gaps))
-    if extra > 0 and over < 0:  # the spare room goes to these gaps first, all of them alike
-        k = min(1.0, -over / extra)
+    # a paragraph that goes on in the next column keeps a blank line at this column's foot
+    reserve = line if seg[-1].get("cont") else 0.0
+    if extra > 0 and over + reserve < 0:  # the spare room goes to these gaps first, all of them alike
+        k = min(1.0, -(over + reserve) / extra)
         gaps = [g + k * (w - g) for w, g in zip(want, gaps)]
         over += k * extra
     scale = 1.0
@@ -504,16 +514,44 @@ def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     for i, it in enumerate(seg):
         it["y"] = y
         y += heights[i] + (gaps[i] if i < len(gaps) else 0)
-    return {"scale": scale, "spare": limit - y}
+    return {"scale": scale, "spare": limit - y, "room": room}
+
+
+def _lines(p: dict, probe: _Probe) -> int:
+    """How many Chinese lines a piece took in its last layout."""
+    if not p["text"]:
+        return 0
+    one, _ = probe.height("中", p["block"], p["rect"].width, p["s"], p["orig"])
+    return max(1, round((p["need"] - one) / (1.25 * p["s"])) + 1)
+
+
+def _resplit(pieces: list[dict], counts: list[float]) -> list[str]:
+    """The paragraph cut into pieces of about these many characters; a count of 0 = an empty piece."""
+    keep = [i for i, c in enumerate(counts) if c >= 1]
+    if len(keep) == 1:
+        texts = [pieces[0]["full"].strip()]
+    else:
+        texts = split_text(pieces[0]["full"], [max(1, round(counts[i])) for i in keep], pieces[0]["groups"])
+    out = [""] * len(pieces)
+    for i, t in zip(keep, texts):
+        out[i] = t
+    return out
 
 
 def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Probe,
             paragraphs: list[list[dict]]) -> list[list[dict]]:
-    """Place all flowing items; a paragraph broken over columns / pages is re-split (up to twice) so
-    the earlier column ends full instead of half empty or overfull. Returns the stretches."""
+    """Place all flowing items. A paragraph broken over columns / pages is re-split (up to twice):
+    - it fits where it starts: it ends there (the rest of the column stays blank);
+    - it goes on in the next column: this column is filled but its bottom line is left blank;
+    - fewer than MIN_TAIL_LINES would stay behind and the next column takes the whole paragraph
+      without squeezing anything: the whole paragraph moves there; else this column is filled up.
+    Returns the stretches."""
     for attempt in range(3):
+        for pieces in paragraphs:  # pieces followed by more of their paragraph
+            for k, p in enumerate(pieces):
+                p["cont"] = bool(p["text"]) and any(q["text"] for q in pieces[k + 1:])
         # a piece emptied by the re-split takes no room (its column starts with what came after it)
-        segs = _segments([it for it in flow if it["type"] == "rigid" or it["text"]], anchors)
+        segs =_segments([it for it in flow if it["type"] == "rigid" or it["text"]], anchors)
         stats = [_place(seg, _limit(seg, segs, anchors), probe) for seg in segs]
         if attempt == 2:
             break
@@ -522,21 +560,40 @@ def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Pr
         for pieces in paragraphs:
             if len(pieces) < 2:
                 continue
-            weights = [float(len(p["text"])) for p in pieces]
+            counts = [float(len(p["text"])) for p in pieces]
             for k, p in enumerate(pieces[:-1]):
                 seg, st = seg_of.get(id(p), (None, None))
-                if seg and seg[-1] is p and st["scale"] == 1.0 and p["need"] > 0 and abs(st["spare"]) > p["s"] * 1.5:
-                    # spare (or missing) height at the bottom of this column -> characters moved over
-                    move = st["spare"] * len(p["text"]) / p["need"]
-                    move = max(-weights[k] + 1, min(move, weights[k + 1]))
-                    weights[k] += move
-                    weights[k + 1] -= move
-            if any(abs(w - len(p["text"])) >= 1 for w, p in zip(weights, pieces)):
-                if weights[-1] < 1:  # everything fits before the break: the paragraph ends there
-                    new = split_text(pieces[0]["full"], [round(w) for w in weights[:-1]], pieces[0]["groups"]) + [""]
+                if not seg or seg[-1] is not p or st["scale"] != 1.0:
+                    continue
+                pitch = 1.25 * p["s"]
+                have = _lines(p, probe)
+                fit = have + int((st["room"] + 0.25 * pitch) // pitch)  # lines this column can hold
+                rest = sum(counts[k + 1:])
+                if counts[k] + rest <= counts[k] * fit / have:
+                    target = counts[k] + rest  # the paragraph ends in this column
                 else:
-                    new = split_text(pieces[0]["full"], [max(1, round(w)) for w in weights], pieces[0]["groups"])
-                if new[0] and new != [p["text"] for p in pieces]:
+                    lines = fit - 1  # it goes on: keep the bottom line blank
+                    if lines < MIN_TAIL_LINES:
+                        nxt = seg_of.get(id(pieces[k + 1]), (None, None))[1]
+                        if nxt and nxt["scale"] == 1.0 and nxt["room"] >= (have + 0.5) * pitch:
+                            lines = 0  # the next column takes it all, nothing squeezed
+                        else:
+                            lines = fit  # stays here, the column filled up as far as it goes
+                    target = counts[k] * max(0, lines) / have
+                move = max(-counts[k], min(target - counts[k], rest))
+                if abs(move) >= 1:
+                    counts[k] += move
+                    if move < 0:  # handed on to the next piece
+                        counts[k + 1] -= move
+                    for j in range(k + 1, len(pieces)):  # taken from the following pieces
+                        if move <= 0:
+                            break
+                        take = min(counts[j], move)
+                        counts[j] -= take
+                        move -= take
+            if any(abs(c - len(p["text"])) >= 1 for c, p in zip(counts, pieces)):
+                new = _resplit(pieces, counts)
+                if any(new) and new != [p["text"] for p in pieces]:
                     for p, t in zip(pieces, new):
                         p["text"] = t
                     changed = True
