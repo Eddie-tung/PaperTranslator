@@ -354,7 +354,7 @@ def _overlap_ratio(inner: pymupdf.Rect, outer: pymupdf.Rect) -> float:
 ANCHOR_KINDS = ("figure", "table", "caption", "heading", "title", "author", "footnote")
 MIN_GAP_RATIO = 0.4  # a stretch that does not fit first squeezes its gaps down to 40 % ...
 MIN_FONT_SCALE = 0.6  # ... then shrinks all its paragraphs by one common factor
-PARA_GAP = 0.5  # smallest gap between two translated paragraphs (font sizes) when there is room
+PARA_GAP_LINES = 2.0  # gap between two translated paragraphs, in Chinese lines, as far as there is room
 
 
 class _Probe:
@@ -476,11 +476,14 @@ def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     floors = [max(g * MIN_GAP_RATIO, min(g, 0.3 * body)) for g in gaps]
     # papers that mark a new paragraph by indenting have ~no gap; the Chinese has no indent, so two
     # paragraphs would run together: give them a small gap when the stretch has the room
-    want = [max(g, PARA_GAP * body) if a["type"] == b["type"] == "text" and a["block"] is not b["block"] else g
-            for g, a, b in zip(gaps, seg, seg[1:])]
+    line = 1.25 * body  # one Chinese line (the line-height of _box_css)
+    want = [max(g, PARA_GAP_LINES * line) if a["type"] == b["type"] == "text" and a["block"] is not b["block"]
+            else g for g, a, b in zip(gaps, seg, seg[1:])]
     extra = sum(w - g for w, g in zip(want, gaps))
-    if extra and over + extra <= 0.5:
-        over, gaps = over + extra, want
+    if extra > 0 and over < 0:  # the spare room goes to these gaps first, all of them alike
+        k = min(1.0, -over / extra)
+        gaps = [g + k * (w - g) for w, g in zip(want, gaps)]
+        over += k * extra
     scale = 1.0
     if over > 0.5:
         squeeze = sum(g - f for g, f in zip(gaps, floors))
