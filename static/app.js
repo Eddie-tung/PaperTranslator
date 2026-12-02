@@ -47,10 +47,12 @@ function fmtElapsed(s) {
   return s < 60 ? `已 ${s} 秒` : `已 ${Math.floor(s / 60)} 分 ${s % 60} 秒`;
 }
 // own: this page asked for it; the card shows only once the server says it is parsing (a paper opened
-// before has no job and opens at once). Otherwise polling gives up when the job stays unknown.
-function trackJob(job, name = "", own = false) {
+// before opens at once, its job already done). Otherwise polling gives up when the job stays unknown.
+// eager: show the card at once, before the server knows the job (the right-click launcher opened this
+// page and is about to upload the PDF).
+function trackJob(job, name = "", { own = false, eager = false } = {}) {
   if (jobs.has(job)) return jobs.get(job);
-  let el = null, stopped = false, unknownSince = Date.now();
+  let el = null, stopped = false, unknownSince = Date.now(), seen = false;
   const t = {
     stop() { stopped = true; jobs.delete(job); if (el) el.remove(); },
   };
@@ -78,6 +80,8 @@ function trackJob(job, name = "", own = false) {
     if (stopped) return;
     if (p && p.known) {
       unknownSince = Date.now();
+      if (p.done && !seen && !el) return own ? undefined : t.stop();  // parsed before: nothing to show
+      seen = true;
       render(p);
       if (p.done) {
         if (!own) {  // own requests: the caller removes the card once the paper is on screen
@@ -86,18 +90,19 @@ function trackJob(job, name = "", own = false) {
         }
         return;
       }
-    } else if (!own && Date.now() - unknownSince > 10000) {
+    } else if (!own && Date.now() - unknownSince > (eager ? 30000 : 10000)) {
       return t.stop();
     }
     setTimeout(tick, 400);
   };
+  if (eager) render({ name, label: "準備中…", elapsed: 0 });
   tick();
   return t;
 }
 // Run an open request (upload / path / url) with a job id and its progress card
 async function withProgress(name, run) {
   const job = newJobId();
-  const t = trackJob(job, name, true);
+  const t = trackJob(job, name, { own: true });
   try { return await run(job); }
   finally { t.stop(); }
 }
@@ -1216,7 +1221,7 @@ function connectEvents() {
   const es = new EventSource("/api/events");
   es.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.hello) { clientId = msg.hello; markActive(); }
+    if (msg.hello) { clientId = msg.hello; markActive(document.hasFocus()); }
     if (msg.parsing) trackJob(msg.parsing.job, msg.parsing.name);  // e.g. a PDF opened from the right-click menu
     if (msg.show) {
       refreshLibrary();
@@ -1227,10 +1232,18 @@ function connectEvents() {
     }
   };
 }
-function markActive() {
+// The server shows a paper from the right-click menu in ONE reader page: a visible one first, then the one
+// used last. touch: this page is being used now (focus, back on screen); without it only says whether
+// it is visible — a page loaded in the background (another browser, a hidden pane) must not take the paper
+function markActive(touch = true) {
   if (!clientId) return;
   fetch("/api/active", { method: "POST", headers: { "Content-Type": "application/json" },
-                         body: JSON.stringify({ client: clientId }) }).catch(() => {});
+                         body: JSON.stringify({ client: clientId, visible: !document.hidden,
+                                                touch: touch && !document.hidden, app: inAppWindow() }) }).catch(() => {});
+}
+// opened as an app window of its own (open_pdf.open_app_window: Edge / Chrome --app): no tabs, no address bar
+function inAppWindow() {
+  return ["standalone", "minimal-ui", "window-controls-overlay"].some((m) => matchMedia(`(display-mode: ${m})`).matches);
 }
 function flashTitle() {  // the browser may not bring the tab to the front; make it noticeable
   if (document.hasFocus()) return;
@@ -1240,8 +1253,8 @@ function flashTitle() {  // the browser may not bring the tab to the front; make
     if (++n > 9 || document.hasFocus()) { clearInterval(t); document.title = orig; }
   }, 700);
 }
-addEventListener("focus", markActive);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) markActive(); });
+addEventListener("focus", () => markActive());
+document.addEventListener("visibilitychange", () => markActive(!document.hidden));
 connectEvents();
 
 addEventListener("hashchange", () => {
@@ -1404,6 +1417,14 @@ async function loadServerInfo() {
   loadServerInfo();
   await refreshLibrary();
   refreshDaily();
+  // #job=…&name=…: opened by the right-click launcher before it sends the PDF — show its parse progress;
+  // the paper itself arrives through /api/events ("show") once it is ready
+  const hp = new URLSearchParams(location.hash.slice(1));
+  if (hp.get("job")) {
+    trackJob(hp.get("job"), hp.get("name") || "", { eager: true });
+    history.replaceState(null, "", location.pathname);  // a reload should not wait on it again
+    return;
+  }
   const m = location.hash.match(/doc=([0-9a-f]{12})/);
   const id = (m && m[1]) || store.get("lastDoc", null);
   if (id) openDoc(id).catch((e) => { store.set("lastDoc", null); toast("無法開啟上次的論文：" + e.message); });

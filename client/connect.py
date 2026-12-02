@@ -32,6 +32,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
@@ -215,30 +216,77 @@ def start_background():
     subprocess.Popen([exe, str(Path(__file__).resolve()), "--serve"], **kwargs)
 
 
-def upload(pdf: Path) -> str:
+def upload(pdf: Path, job: str = "") -> str:
     boundary = uuid.uuid4().hex
     data = pdf.read_bytes()
     body = b"".join([
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{pdf.name}\"\r\n"
         f"Content-Type: application/pdf\r\n\r\n".encode("utf-8"), data, b"\r\n",
         f"--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{pdf.resolve()}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"job\"\r\n\r\n{job}\r\n"
         f"--{boundary}--\r\n".encode("utf-8")])
     req = urllib.request.Request(APP + "/api/upload", data=body, method="POST",
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with urllib.request.urlopen(req, timeout=600) as r:
         return json.load(r)["id"]
 
 
-def show(doc_id: str):
+def _window_tools():
+    """open_pdf's app window (its own window, no browser tabs) and focus helpers, when this copy has them
+    (the laptop may run connect.py with a plain Python: then a normal browser tab)"""
     try:
-        req = urllib.request.Request(APP + "/api/show", data=json.dumps({"doc_id": doc_id}).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=5) as r:
-            if json.load(r).get("delivered"):
-                return  # an open reader tab shows it
-    except (urllib.error.URLError, OSError):
+        sys.path.insert(0, str(HERE.parent))
+        import open_pdf
+        if open_pdf._config().get("app_window", True) and open_pdf._app_browser():
+            return open_pdf
+    except Exception:
         pass
-    webbrowser.open(f"{APP}/#doc={doc_id}")
+    return None
+
+
+def open_window(url: str):
+    tools = _window_tools()
+    if tools:
+        tools.open_app_window(url)
+    else:
+        webbrowser.open(url)
+
+
+def open_reader_first(job: str, name: str) -> bool:
+    """No reader page to show it in: open one now, showing the parse progress of `job` (static/app.js,
+    #job=). With app windows only a page in one counts. True when a page was opened.
+    A server without /api/clients (older version): leave it to show()."""
+    try:
+        with urllib.request.urlopen(APP + "/api/clients", timeout=5) as r:
+            c = json.load(r)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    if "app" in c and _window_tools():
+        if c["app"]:
+            return False
+    elif c.get("used", c.get("visible", c.get("n", 0))):
+        return False
+    open_window(f"{APP}/#job={job}&name={quote(name)}")
+    return True
+
+
+def show(doc_id: str, opened: bool = False):
+    """Show the paper in the open reader tab; a tab just opened may need a few seconds to connect."""
+    for _ in range(30 if opened else 1):
+        try:
+            req = urllib.request.Request(APP + "/api/show", data=json.dumps({"doc_id": doc_id}).encode(),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                if json.load(r).get("delivered"):
+                    tools = _window_tools()
+                    if tools:
+                        tools.focus_reader_window()
+                    return  # an open reader tab shows it
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        if opened:
+            time.sleep(0.5)
+    open_window(f"{APP}/#doc={doc_id}")
 
 
 def main():
@@ -270,9 +318,11 @@ def main():
             pass
         raise SystemExit(f"連不到伺服器上的翻譯程式。{err}\n詳細紀錄：{LOG}")
     if args[:1] == ["--open"] and len(args) > 1:
-        show(upload(Path(args[1])))
+        pdf, job = Path(args[1]), uuid.uuid4().hex[:12]
+        opened = open_reader_first(job, pdf.name)  # the first parse shows its progress there
+        show(upload(pdf, job), opened)
     elif "--no-browser" not in args:
-        webbrowser.open(APP)
+        open_window(APP)
 
 
 if __name__ == "__main__":

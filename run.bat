@@ -23,7 +23,7 @@ REM already running (e.g. started from the right-click menu)? just open the brow
 powershell -NoProfile -Command "try { Invoke-RestMethod http://127.0.0.1:8765/api/config -TimeoutSec 2 | Out-Null; exit 0 } catch { exit 1 }"
 if not errorlevel 1 (
   echo Paper Translator is already running.
-  start "" http://127.0.0.1:8765
+  "%PY%" open_pdf.py --launch
   exit /b 0
 )
 REM make the configured LLM reachable: local Ollama (11434) or SSH tunnel to the lab server (11435)

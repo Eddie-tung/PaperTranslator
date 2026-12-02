@@ -208,6 +208,9 @@ def ingest(data: bytes, name: str, source: str = "", path: str = "", job: str = 
         raise
     if job_started:
         _job_end(job)
+    elif job:  # parsed before: a page waiting on this job (the right-click launcher's tab) can stop waiting
+        _job_start(job, name, None)
+        _job_end(job)
     if not (d / "info.json").exists():
         (d / "info.json").write_text(json.dumps(
             {"name": name, "source": source, "added": time.time()}, ensure_ascii=False), encoding="utf-8")
@@ -682,15 +685,17 @@ async def translate(req: TrReq):
 
 
 # ---------------------------------------------------------------- one reader tab
-# Open reader pages subscribe here; "show this paper" goes to the most recently active page instead of
-# opening yet another browser tab (used by the right-click launcher).
-_clients: list[dict] = []  # {"q": asyncio.Queue, "seen": last activity time}
+# Open reader pages subscribe here; "show this paper" goes to one page instead of opening yet another
+# browser tab (used by the right-click launcher): a visible page first, then the one used last. A page
+# that only connected (loaded in the background: another browser, a hidden preview pane) has seen = 0.
+# A page in an app window of its own (open_pdf.open_app_window) goes before reader tabs in a browser.
+_clients: list[dict] = []  # {"q", "seen": last time it was used, "visible": on screen, "app": in an app window}
 
 
 @app.get("/api/events")
 async def events():
     import uuid
-    client = {"id": uuid.uuid4().hex[:12], "q": asyncio.Queue(), "seen": time.time()}
+    client = {"id": uuid.uuid4().hex[:12], "q": asyncio.Queue(), "seen": 0.0, "visible": False, "app": False}
     _clients.append(client)
 
     async def gen():
@@ -717,14 +722,29 @@ class ShowReq(BaseModel):
 
 class ActiveReq(BaseModel):
     client: str
+    visible: bool = True  # pages of an older app.js send only the id, on focus
+    touch: bool = True
+    app: bool = False
+
+
+@app.get("/api/clients")
+async def clients():
+    """How many reader pages are open / on screen: the right-click launcher opens one first when none is
+    on screen, so the parse progress shows while the paper is analysed"""
+    return {"n": len(_clients), "visible": sum(1 for c in _clients if c["visible"]),
+            "used": sum(1 for c in _clients if c["visible"] or c["seen"]),
+            "app": sum(1 for c in _clients if c["app"])}
 
 
 @app.post("/api/active")
 async def mark_active(req: ActiveReq):
-    """A reader page got focus: it becomes the one that receives the next "show"."""
+    """A reader page got focus / was shown or hidden: decides which page receives the next "show"."""
     for c in _clients:
         if c["id"] == req.client:
-            c["seen"] = time.time()
+            c["visible"] = req.visible
+            c["app"] = req.app
+            if req.touch:
+                c["seen"] = time.time()
     return {"ok": True}
 
 
@@ -733,7 +753,7 @@ async def show(req: ShowReq):
     _doc_dir(req.doc_id)
     if not _clients:
         return {"delivered": 0}
-    target = max(_clients, key=lambda c: c["seen"])
+    target = max(_clients, key=lambda c: (c["app"], c["visible"], c["seen"]))
     await target["q"].put({"show": req.doc_id})
     return {"delivered": 1}
 
@@ -759,7 +779,7 @@ if __name__ == "__main__":
     enforce_storage_limit()  # also on start: the limit may have been lowered in ⚙ 設定
     if "--no-browser" not in sys.argv and not uds:
         import threading
-        threading.Timer(1.2, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+        threading.Timer(1.2, lambda: open_pdf.open_app_window(f"http://127.0.0.1:{port}")).start()
     if uds:
         # only this account may connect: other users of the server can reach any 127.0.0.1 port, but not
         # a socket file with mode 600 inside a 700 directory. The socket is made here: uvicorn's own uds=
