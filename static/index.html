@@ -157,6 +157,8 @@
       <label>同時翻譯段落數 <input name="concurrency" type="number" min="1" max="16"></label>
       <label>Temperature <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
     </div>
+    <label>每次請求合併段落數 <small>1 = 一段一個請求。免費雲端額度（Gemini、Groq）限制的是請求次數，設 10–20 可省下大部分額度</small>
+      <input name="batch_size" type="number" min="1" max="40"></label>
     <label>每日推薦資料夾 <small>每日論文推播下載的地方（裡面有 history.json），上方會出現「📬 每日推薦」</small>
       <input name="daily_dir" placeholder="C:\…\每日推薦論文" autocomplete="off"></label>
     <label>未讀資料夾 <small>裡面的論文上方會出現「☐ 讀完」，按了就搬到它該放的資料夾（依資料夾裡的 .unread.json）</small>

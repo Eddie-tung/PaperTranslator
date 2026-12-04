@@ -443,18 +443,111 @@ def _http() -> httpx.AsyncClient:
     return c
 
 
+def max_tokens_for(text: str) -> int:
+    # a translation is never much longer than its source; stops run-away / invented output
+    # (a ⟦12⟧ token is 4 characters but several model tokens: formula-dense paragraphs get the difference)
+    return int(len(text) * 1.2) + 64 + 6 * len(TOKEN_RE.findall(text))
+
+
 async def stream_translation(cfg: dict, text: str, kind: str = "paragraph", title: str = "",
                              ocr: bool = False) -> AsyncIterator[str]:
+    async for piece in stream_chat(cfg, build_messages(cfg, text, kind, title, ocr), max_tokens_for(text)):
+        yield piece
+
+
+# ---------------------------------------------------------------- several paragraphs in one request
+# Free cloud tiers (Gemini, Groq, OpenRouter) cap requests per minute / day, not tokens: one request per
+# paragraph burns a day's quota on two papers. A batch sends consecutive paragraphs under numbered markers
+# and splits the answer back by the same markers; an item that comes back missing or broken is translated
+# again on its own (app.py), so a batch never makes a paragraph worse than the one-by-one path.
+BATCH_MARK_RE = re.compile(r"\[\[#(\d+)\]\]")
+
+BATCH_HINT = (
+    "The user message holds several separate passages of the paper, each starting with a marker line such "
+    "as [[#1]]. Translate every passage on its own. Output the same markers in the same order, each marker "
+    "on its own line followed by that passage's translation. Write every marker exactly once; never merge, "
+    "split, skip or reorder passages, and never write a marker that is not in the input.")
+
+
+def batchable(cfg: dict, text: str, kind: str) -> bool:
+    """Blocks the one-request-per-paragraph path treats specially stay on it: headings and titles (own
+    prompt, no demos), footnote anchors (kept outside the model) and formula-dense paragraphs (translated
+    sentence by sentence)."""
+    return (kind in ("paragraph", "caption") and "translategemma" not in cfg.get("model", "").lower()
+            and not NOTE_RE.search(text) and len(TOKEN_RE.findall(text)) < 5)
+
+
+def _batch_text(texts: list[str]) -> str:
+    return "\n\n".join(f"[[#{i + 1}]]\n{t}" for i, t in enumerate(texts))
+
+
+def build_batch_messages(cfg: dict, texts: list[str], title: str, ocr: bool = False) -> list[dict]:
+    msgs = build_messages(cfg, "", "paragraph", title, ocr)[:1]  # the system prompt alone
+    msgs[0]["content"] += "\n" + BATCH_HINT
+    msgs += [{"role": "user", "content": _batch_text([s for s, _ in DEMOS])},
+             {"role": "assistant", "content": _batch_text([t for _, t in DEMOS])}]
+    return msgs + [{"role": "user", "content": _batch_text(texts)}]
+
+
+class BatchSplitter:
+    """Cuts a streamed batch answer at its [[#n]] markers: feed() returns (item, text) pieces as they
+    become certain — a trailing "[[#1" is held back until it is known not to be a marker."""
+
+    def __init__(self, n: int):
+        self.n, self.buf, self.cur = n, "", None
+        self.parts: dict[int, str] = {}
+        self.dupes = False  # a marker written twice: the split can't be trusted for that item
+
+    def _emit(self, s: str, out: list):
+        if self.cur is not None and s:
+            self.parts[self.cur] = self.parts.get(self.cur, "") + s
+            out.append((self.cur, s))
+
+    def feed(self, s: str, final: bool = False) -> list[tuple[int, str]]:
+        self.buf += s
+        out: list[tuple[int, str]] = []
+        while True:
+            m = BATCH_MARK_RE.search(self.buf)
+            if not m:
+                break
+            self._emit(self.buf[:m.start()], out)
+            i = int(m.group(1)) - 1
+            if not 0 <= i < self.n or i in self.parts:
+                self.dupes = True
+                self.parts.pop(i, None)
+                self.cur = None  # text after a bad marker belongs to no item
+            else:
+                self.cur = i
+                self.parts[i] = ""
+            self.buf = self.buf[m.end():].lstrip("\n")
+        # hold back from the first "[" of the last 8 characters (a marker is at most "[[#999]]")
+        keep = -1 if final else self.buf.find("[", max(0, len(self.buf) - 8))
+        if keep < 0:
+            keep = len(self.buf)
+        self._emit(self.buf[:keep], out)
+        self.buf = self.buf[keep:]
+        return out
+
+
+async def stream_batch(cfg: dict, texts: list[str], title: str, *, ocr: bool,
+                       splitter: BatchSplitter) -> AsyncIterator[tuple[int, str]]:
+    budget = sum(max_tokens_for(t) for t in texts) + 16 * len(texts)
+    async for piece in stream_chat(cfg, build_batch_messages(cfg, texts, title, ocr), budget):
+        for item in splitter.feed(piece):
+            yield item
+    for item in splitter.feed("", final=True):
+        yield item
+
+
+async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> AsyncIterator[str]:
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
     body = {
         "model": cfg["model"],
-        "messages": build_messages(cfg, text, kind, title, ocr),
+        "messages": messages,
         "temperature": cfg.get("temperature", 0.2),
         "stream": True,
-        # a translation is never much longer than its source; stops run-away / invented output
-        # (a ⟦12⟧ token is 4 characters but several model tokens: formula-dense paragraphs get the difference)
-        "max_tokens": int(len(text) * 1.2) + 64 + 6 * len(TOKEN_RE.findall(text)),
+        "max_tokens": max_tokens,
     }
     extra = cfg.get("extra_body") or {}
     if isinstance(extra, str):

@@ -917,12 +917,109 @@ function retranslateDoc() {
 
 function pump() {
   const limit = Math.max(1, +cfg.concurrency || 2);
-  while (running.size < limit) {
+  const size = Math.max(1, +cfg.batch_size || 1);
+  // requests in flight: a batch shares one AbortController among its paragraphs
+  while (new Set(running.values()).size < limit) {
     const id = nextId();
     if (id === null) break;
-    startTranslate(id, forced.delete(id));  // (delete: true when ↻ 整篇重翻 queued it)
+    if (size > 1) startBatch(batchFrom(id, size));
+    else startTranslate(id, forced.delete(id));  // (delete: true when ↻ 整篇重翻 queued it)
   }
   updateProgress();
+}
+
+const BATCH_CHARS = 6000;  // keeps one answer well inside a free model's output limit
+
+// `first` and the pending paragraphs right after it in document order, up to `size` / BATCH_CHARS
+function batchFrom(first, size) {
+  const ids = [first];
+  let chars = doc.blocks[first].text.length, seen = false;
+  for (const id of els.keys()) {
+    if (id === first) { seen = true; continue; }
+    if (!seen || !pending.has(id) || running.has(id)) continue;
+    chars += doc.blocks[id].text.length;
+    if (ids.length >= size || chars > BATCH_CHARS) break;
+    ids.push(id);
+  }
+  return ids;
+}
+
+// one SSE event of /api/translate (st: that paragraph's text so far); throws on an error event
+function applyEvent(id, ev, st) {
+  const tr = els.get(id);
+  if (!tr) return;
+  if (ev.error) throw new Error(ev.error);
+  if (ev.reset) { st.text = ""; tr.textContent = ""; }  // server retries when formula tokens were lost
+  if (ev.t) { st.text += ev.t; fillRich(tr, st.text, doc.blocks[id]); }
+  if (ev.done) setDone(id, ev.text || st.text);
+}
+
+async function* sseEvents(r) {
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 2);
+      if (line.startsWith("data:")) yield JSON.parse(line.slice(5));
+    }
+  }
+}
+
+function showFailure(id, msg) {
+  const tr = els.get(id);
+  if (!tr) return;
+  tr.className = "tr error";
+  tr.textContent = "翻譯失敗：" + msg + "（點 ↻ 重試）";
+  pending.delete(id);  // don't hammer a broken server; user retries manually
+}
+
+// several paragraphs in one request (⚙ 每次請求合併段落數): /api/translate_batch tags each event with its id
+async function startBatch(ids) {
+  if (!doc) return;
+  const ctrl = new AbortController();
+  const force = ids.filter((id) => forced.delete(id));
+  const st = new Map(ids.map((id) => [id, { text: "" }]));
+  for (const id of ids) {
+    running.set(id, ctrl);
+    pending.add(id);
+    const tr = els.get(id);
+    tr.className = "tr loading";
+    if (!force.includes(id)) tr.textContent = "";
+  }
+  updateProgress();
+  const docId = doc.id;
+  const open = new Set(ids);
+  try {
+    const r = await fetch("/api/translate_batch", {
+      method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: docId, block_ids: ids, force }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    for await (const ev of sseEvents(r)) {
+      if (!open.has(ev.id)) continue;
+      try { applyEvent(ev.id, ev, st.get(ev.id)); } catch (e) {
+        open.delete(ev.id);
+        if (doc && doc.id === docId) showFailure(ev.id, e.message);
+        continue;
+      }
+      if (ev.done) open.delete(ev.id);
+    }
+    if (open.size) throw new Error("伺服器沒有回傳這段");
+  } catch (e) {
+    if (e.name === "AbortError") return;
+    if (doc && doc.id === docId) {
+      for (const id of open) showFailure(id, e.message);
+      if (/ConnectError|ConnectTimeout|502/.test(e.message)) toast("連不到 LLM 伺服器，請到 ⚙ 設定檢查 Base URL");
+    }
+  } finally {
+    for (const id of ids) if (running.get(id) === ctrl) running.delete(id);
+    if (doc && doc.id === docId) pump();
+  }
 }
 
 function setDone(id, text) {
@@ -951,30 +1048,12 @@ async function startTranslate(id, force = false) {
       body: JSON.stringify({ doc_id: docId, block_id: id, force }),
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const reader = r.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "", text = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) >= 0) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 2);
-        if (!line.startsWith("data:")) continue;
-        const ev = JSON.parse(line.slice(5));
-        if (ev.error) throw new Error(ev.error);
-        if (ev.reset) { text = ""; tr.textContent = ""; }  // server retries when formula tokens were lost
-        if (ev.t) { text += ev.t; fillRich(tr, text, doc.blocks[id]); }
-        if (ev.done) setDone(id, ev.text || text);
-      }
-    }
+    const st = { text: "" };
+    for await (const ev of sseEvents(r)) applyEvent(id, ev, st);
   } catch (e) {
     if (e.name === "AbortError") return;
     if (doc && doc.id === docId) {
-      tr.className = "tr error";
-      tr.textContent = "翻譯失敗：" + e.message + "（點 ↻ 重試）";
-      pending.delete(id);  // don't hammer a broken server; user retries manually
+      showFailure(id, e.message);
       if (/ConnectError|ConnectTimeout|502/.test(e.message)) toast("連不到 LLM 伺服器，請到 ⚙ 設定檢查 Base URL");
     }
   } finally {

@@ -52,6 +52,7 @@ DEFAULT_CONFIG = {
     "auto_translate": True,  # translate the whole paper after opening (on-screen paragraphs first)
     "cjk_font": "noto-sans",  # reader font: noto-sans | noto-serif | wenkai | jhenghei
     "concurrency": 3,  # lab GPU; set 1 for a laptop IPEX-LLM Ollama (parallel requests corrupt its output)
+    "batch_size": 1,  # paragraphs per LLM request; 10–20 for free cloud tiers that cap requests per day
     "extra_body": "",
     "timeout": 180,
     "paper_dirs": [],  # folders shown in the side bar (資料夾); PDFs under them open with one click
@@ -667,68 +668,141 @@ def key_text(meta: dict, b: dict) -> str:
     return ("ocr|" if meta.get("scanned") else "") + source_text(b)
 
 
+def cached_translation(cfg: dict, meta: dict, b: dict) -> str | None:
+    key, lkey = tr.cache_key(cfg, key_text(meta, b)), tr.latest_key(cfg, key_text(meta, b))
+    hit = cache.get_many([key]).get(key) or cache.get_many([lkey], table="latest").get(lkey)
+    return tr.postprocess(cfg, hit, b["text"], b["kind"]) if hit else None
+
+
+async def translate_one(doc_id: str, meta: dict, b: dict, cfg: dict, force: bool):
+    """Events (dicts) of translating one block: start / t / reset, then done or error."""
+    src = source_text(b)
+    key, lkey = tr.cache_key(cfg, key_text(meta, b)), tr.latest_key(cfg, key_text(meta, b))
+    if not force:
+        hit = cached_translation(cfg, meta, b)
+        if hit:
+            yield {"done": True, "text": hit, "cached": True}
+            return
+    full, missing, lost = "", [], []
+    try:
+        async with llm_slot():
+            # a second try when formula tokens went missing or a name (AASIST, RQ1) was translated;
+            # on that try the lost names travel as ⟦n⟧ tokens, which the model copies through
+            run_src, mapping = src, {}
+            if meta.get("scanned") and b["kind"] in ("heading", "title"):
+                # an old paper's own terms ("Cepstrum Pitch Determination"): a heading has no worked
+                # examples, so the model translates every word. Words its body translations keep in
+                # English go through as tokens, like names
+                run_src, mapping = tr.mask_names(src, kept_terms(doc_id, src))
+            for attempt in range(2):
+                if attempt:
+                    yield {"reset": True}
+                    run_src, mapping = tr.mask_names(src, lost)
+                yield {"start": True}
+                full = ""
+                split_sentences = (b["kind"] == "paragraph"
+                                   and (attempt > 0 or len(tr.TOKEN_RE.findall(run_src)) >= 5))
+                async for piece in tr.stream_anchored(cfg, run_src, b["kind"], meta.get("title", ""),
+                                                     ocr=bool(meta.get("scanned")),
+                                                     split_sentences=split_sentences):
+                    full += piece
+                    yield {"t": piece}
+                full, missing = tr.fix_tokens(run_src, full)
+                missing = [m for m in missing if m not in mapping]
+                full = tr.unmask(full, mapping)
+                lost = tr.missing_names(src, full)  # src: formulas already ⟦n⟧ tokens
+                if not missing and not lost:
+                    break
+    except Exception as e:
+        yield {"error": f"{type(e).__name__}: {e}"}
+        return
+    if lost and not tr.TOKEN_RE.search(src) and b["kind"] == "heading" and tr.only_names(b["text"]):
+        full = b["text"]  # "3. AASIST": nothing to translate, and the model keeps renaming it
+    full = tr.postprocess(cfg, full, b["text"], b["kind"])
+    full, missing = tr.fix_tokens(src, full)
+    if missing:
+        yield {"error": "翻譯遺漏行內公式，無法確認公式位置"}
+        return
+    if full:
+        cache.put(key, full, lkey)
+    yield {"done": True, "text": full}
+
+
+def _sse_stream(gen) -> StreamingResponse:
+    async def body():
+        async for ev in gen:
+            yield _sse(ev)
+    return StreamingResponse(body(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 @app.post("/api/translate")
 async def translate(req: TrReq):
     meta = get_doc(req.doc_id)
     if not 0 <= req.block_id < len(meta["blocks"]):
         raise HTTPException(404, "no such block")
-    b = meta["blocks"][req.block_id]
+    return _sse_stream(translate_one(req.doc_id, meta, meta["blocks"][req.block_id], load_config(), req.force))
+
+
+class BatchReq(BaseModel):
+    doc_id: str
+    block_ids: list[int]
+    force: list[int] = []  # ids that ↻ 整篇重翻 asked for again, cached or not
+
+
+@app.post("/api/translate_batch")
+async def translate_batch(req: BatchReq):
+    """Several blocks in one LLM request (config batch_size; for request-capped free cloud tiers).
+    Events are those of /api/translate plus "id". Blocks the batch can't take, or that come back missing
+    or broken, go through translate_one afterwards — one request each, as before."""
+    meta = get_doc(req.doc_id)
+    ids = [i for i in dict.fromkeys(req.block_ids) if 0 <= i < len(meta["blocks"])]
     cfg = load_config()
-    src = source_text(b)
-    key, lkey = tr.cache_key(cfg, key_text(meta, b)), tr.latest_key(cfg, key_text(meta, b))
+    force = set(req.force)
+    ocr = bool(meta.get("scanned"))
 
     async def gen():
-        if not req.force:
-            hit = cache.get_many([key]).get(key) or cache.get_many([lkey], table="latest").get(lkey)
+        batch, single = [], []
+        for i in ids:
+            b = meta["blocks"][i]
+            hit = None if i in force else cached_translation(cfg, meta, b)
             if hit:
-                yield _sse({"done": True, "text": tr.postprocess(cfg, hit, b["text"], b["kind"]), "cached": True})
+                yield {"id": i, "done": True, "text": hit, "cached": True}
+            elif tr.batchable(cfg, source_text(b), b["kind"]):
+                batch.append(i)
+            else:
+                single.append(i)
+        if len(batch) == 1:
+            single, batch = batch + single, []
+        if batch:
+            srcs = [source_text(meta["blocks"][i]) for i in batch]
+            sp = tr.BatchSplitter(len(batch))
+            try:
+                async with llm_slot():
+                    for i in batch:
+                        yield {"id": i, "start": True}
+                    async for k, piece in tr.stream_batch(cfg, srcs, meta.get("title", ""), ocr=ocr, splitter=sp):
+                        yield {"id": batch[k], "t": piece}
+            except Exception as e:
+                for i in batch + single:
+                    yield {"id": i, "error": f"{type(e).__name__}: {e}"}
                 return
-        full, missing, lost = "", [], []
-        try:
-            async with llm_slot():
-                # a second try when formula tokens went missing or a name (AASIST, RQ1) was translated;
-                # on that try the lost names travel as ⟦n⟧ tokens, which the model copies through
-                run_src, mapping = src, {}
-                if meta.get("scanned") and b["kind"] in ("heading", "title"):
-                    # an old paper's own terms ("Cepstrum Pitch Determination"): a heading has no worked
-                    # examples, so the model translates every word. Words its body translations keep in
-                    # English go through as tokens, like names
-                    run_src, mapping = tr.mask_names(src, kept_terms(req.doc_id, src))
-                for attempt in range(2):
-                    if attempt:
-                        yield _sse({"reset": True})
-                        run_src, mapping = tr.mask_names(src, lost)
-                    yield _sse({"start": True})
-                    full = ""
-                    split_sentences = (b["kind"] == "paragraph"
-                                       and (attempt > 0 or len(tr.TOKEN_RE.findall(run_src)) >= 5))
-                    async for piece in tr.stream_anchored(cfg, run_src, b["kind"], meta.get("title", ""),
-                                                         ocr=bool(meta.get("scanned")),
-                                                         split_sentences=split_sentences):
-                        full += piece
-                        yield _sse({"t": piece})
-                    full, missing = tr.fix_tokens(run_src, full)
-                    missing = [m for m in missing if m not in mapping]
-                    full = tr.unmask(full, mapping)
-                    lost = tr.missing_names(src, full)  # src: formulas already ⟦n⟧ tokens
-                    if not missing and not lost:
-                        break
-        except Exception as e:
-            yield _sse({"error": f"{type(e).__name__}: {e}"})
-            return
-        if lost and not tr.TOKEN_RE.search(src) and b["kind"] == "heading" and tr.only_names(b["text"]):
-            full = b["text"]  # "3. AASIST": nothing to translate, and the model keeps renaming it
-        full = tr.postprocess(cfg, full, b["text"], b["kind"])
-        full, missing = tr.fix_tokens(src, full)
-        if missing:
-            yield _sse({"error": "翻譯遺漏行內公式，無法確認公式位置"})
-            return
-        if full:
-            cache.put(key, full, lkey)
-        yield _sse({"done": True, "text": full})
+            for k, i in enumerate(batch):
+                b, src = meta["blocks"][i], srcs[k]
+                full = tr.postprocess(cfg, sp.parts.get(k, ""), b["text"], b["kind"])
+                full, missing = tr.fix_tokens(src, full)
+                if k in sp.parts and not missing and not tr.missing_names(src, full) \
+                        and not tr.looks_broken(cfg, b["text"], full):
+                    cache.put(tr.cache_key(cfg, key_text(meta, b)), full, tr.latest_key(cfg, key_text(meta, b)))
+                    yield {"id": i, "done": True, "text": full}
+                else:  # lost in the batch: the one-by-one path, with its own retries
+                    single.append(i)
+                    yield {"id": i, "reset": True}
+        for i in sorted(single):
+            async for ev in translate_one(req.doc_id, meta, meta["blocks"][i], cfg, force=True):
+                yield {"id": i, **ev}
 
-    return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _sse_stream(gen())
 
 
 # ---------------------------------------------------------------- one reader tab
