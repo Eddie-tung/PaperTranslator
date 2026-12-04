@@ -111,23 +111,104 @@ def paths_by_id() -> dict[str, str]:
 PICK_PS = r"""
 Add-Type -AssemblyName System.Windows.Forms
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-$d = New-Object System.Windows.Forms.FolderBrowserDialog
-$d.Description = '選擇放論文 PDF 的資料夾'
-$d.ShowNewFolderButton = $false
-$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
-if ($d.ShowDialog($owner) -eq 'OK') { $d.SelectedPath }
+# The server is a background process: Windows won't let it take the foreground, so the dialog opened
+# behind the reader window. An owner that is really shown (invisible, topmost) keeps the dialog above
+# every window; joining the foreground window's input queue lets it take the focus too.
+# PtPick: the Explorer-style folder picker (IFileOpenDialog + FOS_PICKFOLDERS: address bar, search,
+# navigation pane). Windows PowerShell's FolderBrowserDialog is the old tree-only "瀏覽資料夾" box.
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class PtFileOpenDialog {}
+[ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPtShellItem {
+  void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+  void GetParent(out IPtShellItem ppsi);
+  void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+}
+[ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPtFileDialog {
+  [PreserveSig] int Show(IntPtr parent);
+  void SetFileTypes(uint n, IntPtr spec);
+  void SetFileTypeIndex(uint i);
+  void GetFileTypeIndex(out uint i);
+  void Advise(IntPtr sink, out uint cookie);
+  void Unadvise(uint cookie);
+  void SetOptions(uint fos);
+  void GetOptions(out uint fos);
+  void SetDefaultFolder(IPtShellItem si);
+  void SetFolder(IPtShellItem si);
+  void GetFolder(out IPtShellItem si);
+  void GetCurrentSelection(out IPtShellItem si);
+  void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+  void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+  void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+  void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+  void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+  void GetResult(out IPtShellItem si);
+}
+public static class PtPick {
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+  static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IPtShellItem item);
+  // the chosen path; "" = cancelled
+  public static string Show(IntPtr owner, string title, string start) {
+    var d = (IPtFileDialog)new PtFileOpenDialog();
+    uint fos; d.GetOptions(out fos);
+    d.SetOptions(fos | 0x20 | 0x40 | 0x800);  // PICKFOLDERS | FORCEFILESYSTEM | PATHMUSTEXIST
+    d.SetTitle(title);
+    d.SetOkButtonLabel("選擇這個資料夾");
+    if (!string.IsNullOrEmpty(start) && System.IO.Directory.Exists(start)) {
+      try { var g = typeof(IPtShellItem).GUID; IPtShellItem si;
+            SHCreateItemFromParsingName(start, IntPtr.Zero, ref g, out si); d.SetFolder(si); } catch {}
+    }
+    if (d.Show(owner) != 0) return "";  // 0x800704C7: cancelled
+    IPtShellItem res; d.GetResult(out res);
+    string path; res.GetDisplayName(0x80058000, out path);  // SIGDN_FILESYSPATH
+    return path;
+  }
+}
+public static class PtFg {
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  public static void Bring(IntPtr h) {
+    uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero), me = GetCurrentThreadId();
+    bool joined = fg != 0 && fg != me && AttachThreadInput(me, fg, true);
+    BringWindowToTop(h); SetForegroundWindow(h);
+    if (joined) AttachThreadInput(me, fg, false);
+  }
+}
+'@
+$owner = New-Object System.Windows.Forms.Form -Property @{
+  TopMost = $true; ShowInTaskbar = $false; Opacity = 0; FormBorderStyle = 'None'
+  StartPosition = 'CenterScreen'; Width = 1; Height = 1 }
+$owner.Show()
+[PtFg]::Bring($owner.Handle)
+try { [PtPick]::Show($owner.Handle, '選擇放論文 PDF 的資料夾', $env:PT_PICK_START) }
+catch {  # the modern dialog failed (an old Windows?): the tree one
+  $d = New-Object System.Windows.Forms.FolderBrowserDialog
+  $d.Description = '選擇放論文 PDF 的資料夾'
+  $d.ShowNewFolderButton = $false
+  if ($env:PT_PICK_START) { $d.SelectedPath = $env:PT_PICK_START }
+  if ($d.ShowDialog($owner) -eq 'OK') { $d.SelectedPath }
+}
+$owner.Close()
 """
 
 
-def pick_folder() -> str | None:
-    """The system's own folder dialog (the browser can't hand a folder path to the page). "" = cancelled,
-    None = no dialog here (a server without a screen, Linux without zenity): the page asks for the path."""
+def pick_folder(start: str = "") -> str | None:
+    """The system's own folder dialog (the browser can't hand a folder path to the page), opened at `start`
+    when given. "" = cancelled, None = no dialog here (a server without a screen, Linux without zenity):
+    the page asks for the path."""
     import shutil
     import sys
     if sys.platform == "win32":
         cmd = base64.b64encode(PICK_PS.encode("utf-16-le")).decode()
         r = subprocess.run(["powershell", "-NoProfile", "-STA", "-EncodedCommand", cmd],
-                           capture_output=True, timeout=600, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                           capture_output=True, timeout=600, env={**os.environ, "PT_PICK_START": start or ""},
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     elif sys.platform == "darwin":
         r = subprocess.run(["osascript", "-e", 'POSIX path of (choose folder with prompt "選放論文 PDF 的資料夾")'],
                            capture_output=True, timeout=600)

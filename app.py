@@ -343,7 +343,8 @@ async def restart():
 
 @app.post("/api/pick_folder")
 async def pick_folder():
-    path = await asyncio.to_thread(folders.pick_folder)
+    dirs = load_config().get("paper_dirs") or []
+    path = await asyncio.to_thread(folders.pick_folder, dirs[0] if dirs else "")  # opens where the papers are
     # None: no folder dialog on this machine (a server without a screen) -> the page asks for the path
     return {"path": path or "", "manual": path is None}
 

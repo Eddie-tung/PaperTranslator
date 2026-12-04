@@ -441,7 +441,7 @@ async function setPaperDirs(dirs) {
 }
 
 async function addFolder() {
-  toast("請在跳出的視窗選資料夾（可能在瀏覽器後面）", 6000);
+  toast("請在跳出的視窗選資料夾", 3000);
   let { path, manual } = await api("/api/pick_folder", { method: "POST" });
   if (manual) {  // no folder dialog where the server runs (a remote Linux server): type the path there
     path = (prompt("這台伺服器沒有選資料夾的視窗，請輸入伺服器上放論文 PDF 的資料夾路徑：") || "").trim();
