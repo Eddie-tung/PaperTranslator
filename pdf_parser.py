@@ -305,6 +305,15 @@ def _absorb_glue(spans: list[dict], kinds: list[str]) -> tuple[list[dict], list[
     return out, ks
 
 
+def _ink_origin_y(sp: dict) -> float:
+    """Baseline of a span's first visible glyph. A span's own origin is its first character's, and a
+    superscript set as " src" starts with a blank sitting on the line's baseline: f^src read as text."""
+    for ch in sp.get("chars") or []:
+        if ch["c"].strip():
+            return ch["origin"][1]
+    return sp["origin"][1]
+
+
 def _math_runs(spans: list[dict], lead_operand: bool = False) -> tuple[list[tuple[int, int]], float, list[dict]]:
     """(first, last) span indices of each inline-math run in a line, the line's baseline, and the spans
     those indices count in (plain spans next to a formula come back split, see _absorb_glue).
@@ -331,7 +340,7 @@ def _math_runs(spans: list[dict], lead_operand: bool = False) -> tuple[list[tupl
         if not s.strip():
             kinds.append("S")
         elif (sp.get("math_seed") or MATH_FONT_RE.search(sp["font"])
-              or (sp["size"] < dom * 0.85 and abs(sp["origin"][1] - base) > 0.8)):
+              or (sp["size"] < dom * 0.85 and abs(_ink_origin_y(sp) - base) > 0.8)):
             kinds.append("M")  # math font, or a sub- / superscript
         elif GLUE_RE.match(s) and len(s.strip()) <= 4:
             kinds.append("G")
@@ -1159,9 +1168,23 @@ def _rejoin_probability_fractions(b: dict) -> None:
     b["mtext"] = adjacent.sub(join, b["mtext"])
 
 
+# TeX's extension font (cmex) has its big delimiters at code points 0x00-0x1F, which extraction passes on as
+# control characters: "max\x000, |…| − τ\x01" for "max(0, |…| − τ)"
+CMEX_DELIMS = dict(enumerate("()[]⌊⌋⌈⌉{}⟨⟩|‖/\\()()[]⌊⌋⌈⌉{}⟨⟩/\\"))
+
+
+def _cmex_delimiters(ln: dict):
+    for sp in ln["spans"]:
+        if re.search(r"CMEX", sp.get("font", ""), re.I) and any(ord(c) < 32 for c in sp.get("text") or ""):
+            sp["text"] = "".join(CMEX_DELIMS.get(ord(c), c) for c in sp["text"])
+            for ch in sp.get("chars") or []:
+                ch["c"] = CMEX_DELIMS.get(ord(ch["c"]), ch["c"]) if len(ch["c"]) == 1 else ch["c"]
+
+
 def _line_info(ln: dict, lead_operand: bool = False) -> dict | None:
     if abs(ln["dir"][0] - 1) > 0.01:  # skip rotated text (arXiv side stamp, axis labels)
         return None
+    _cmex_delimiters(ln)
     t, n, n_math, n_bold, n_mono, sizes = "", 0, 0, 0, 0, []
     for sp in ln["spans"]:
         s = _clean(sp["text"])
@@ -1561,6 +1584,21 @@ def _text_items(page: pymupdf.Page, body_size: float) -> list[dict]:
     return items
 
 
+RELATION_EDGE = set("=<>≤≥≈≠≡∝∈∉⊂⊆:→←↦")
+
+
+def _join_gap(a: dict, b: dict) -> float:
+    """Widest blank (in em) between two pieces of one printed line. A word space after a formula ("…(W)⊤f^src"
+    | "is the cosine similarity") is ~0.35–0.45 em in a justified line, and math sets a thick space around a
+    relation ("… and M^spk" | "= max(0, …)": 0.6 em). At 0.35 em both stayed apart: the formula's piece was
+    classified an equation and merged into the display above, its words lost from the paragraph."""
+    text = lambda ln: "".join(sp.get("text") or "".join(ch["c"] for ch in sp.get("chars", [])) for sp in ln["spans"])
+    ta, tb = text(a).rstrip(), text(b).lstrip()
+    if (ta and ta[-1] in RELATION_EDGE) or (tb and tb[0] in RELATION_EDGE):
+        return 0.7
+    return 0.5
+
+
 def _fragments_join(a: dict, b: dict) -> bool:
     """Are text lines a and b (a starting left of b) pieces of one printed line? Text extraction cuts a line
     around tall math into blocks of their own, out of reading order: "suppose |(v⊤" … "⋆v⋆)2 −(v⊤" …
@@ -1575,12 +1613,48 @@ def _fragments_join(a: dict, b: dict) -> bool:
         return False
     if not (a["_math"] or b["_math"]):
         return False  # math cut it; plain pieces side by side are table cells / labels ("APbox" "75")
-    if rb.x0 - ra.x1 > 0.35 * big or min(ra.x1, rb.x1) - max(ra.x0, rb.x0) > 0.5 * min(ra.width, rb.width):
+    if rb.x0 - ra.x1 > _join_gap(a, b) * big or min(ra.x1, rb.x1) - max(ra.x0, rb.x0) > 0.5 * min(ra.width, rb.width):
         return False  # apart (the other column, a table cell), or one over the other
     overlap = min(ra.y1, rb.y1) - max(ra.y0, rb.y0)
     if overlap <= 0:
         return False
+    if _delimiter_only(a) or _delimiter_only(b):
+        # a big "(" / ")" from the extension font (CMEX) has its origin at the glyph's top, not on the
+        # baseline: "= max" | "(" | "0, |(f…| − τ" | ")" broke at both brackets. It belongs to the line it
+        # spans vertically
+        return overlap > 0.7 * min(ra.height, rb.height)
     return abs(a["_base"] - b["_base"]) <= 0.12 * big and overlap > 0.5 * min(ra.height, rb.height)
+
+
+def _spaced_spans(members: list[dict]) -> list[dict]:
+    """The spans of a printed line's pieces (left to right) in one list. Where a piece starts a visible gap
+    after the one before it and neither side has a blank glyph there, a space goes in: the word space
+    after a formula is a gap, not a character ("…⊤f^src" | "is the cosine" read "srcis")."""
+    out: list[dict] = []
+    right = None
+    for m in members:
+        spans = list(m["spans"])
+        chars = spans[0].get("chars") if spans else None
+        last = out[-1].get("chars") if out else None
+        if (right is not None and chars and last and chars[0]["c"].strip() and last[-1]["c"].strip()
+                and m["bbox"][0] - right > 0.2 * m["_size"]):
+            first = chars[0]
+            blank = {"c": " ", "origin": (right, first["origin"][1]), "synthetic": True,
+                     "bbox": (right, first["bbox"][1], first["bbox"][0], first["bbox"][3])}
+            spans[0] = {**spans[0], "chars": [blank] + list(chars), "bbox": (right, *spans[0]["bbox"][1:])}
+        out += spans
+        right = m["bbox"][2] if right is None else max(right, m["bbox"][2])
+    return out
+
+
+def _delimiter_only(ln: dict) -> bool:
+    """A line piece that is nothing but big brackets of TeX's extension font (its code points 0x00-0x1F,
+    see CMEX_DELIMS). Not its radicals: a √ reaches up into the line above, and joining by overlap pulled
+    "σ₁ = σ√(v⊤v)" out of its sentence."""
+    chars = [ch["c"] for sp in ln["spans"] for ch in sp.get("chars", []) if ch["c"].strip()]
+    return bool(chars) and all(re.search(r"CMEX", sp.get("font", ""), re.I) for sp in ln["spans"]
+                               if any(ch["c"].strip() for ch in sp.get("chars", []))) \
+        and all(len(c) == 1 and ord(c) < 32 for c in chars)
 
 
 def _split_at_gaps(sp: dict) -> list[dict]:
@@ -1658,7 +1732,7 @@ def _merge_line_fragments(blocks: list[dict]) -> None:
     group = {id(ln): [ln] for ln in lines}
     for i, a in enumerate(lines):
         for b in lines[i + 1:]:
-            if b["bbox"][0] - a["bbox"][2] > 0.35 * max(a["_size"], b["_size"]):
+            if b["bbox"][0] - a["bbox"][2] > 0.7 * max(a["_size"], b["_size"]):  # (_fragments_join: the exact gap)
                 continue
             if group[id(a)] is not group[id(b)] and _fragments_join(a, b):
                 merged = group[id(a)] + group[id(b)]
@@ -1680,7 +1754,7 @@ def _merge_line_fragments(blocks: list[dict]) -> None:
         for m in members:
             box |= pymupdf.Rect(m["bbox"])
         # piece by piece, left to right (a piece keeps its own order: "h(l)" + "i,1" stays h⁽ˡ⁾ᵢ,₁)
-        joined = {**host, "spans": [sp for m in members for sp in m["spans"]], "bbox": tuple(box)}
+        joined = {**host, "spans": _spaced_spans(members), "bbox": tuple(box)}
         for m in members:
             owner = m["_block"]["lines"]
             k = next(i for i, x in enumerate(owner) if x is m)
@@ -2206,6 +2280,8 @@ def _absorb_inline_operators(items: list[dict], pno: int) -> list[dict]:
         e, t = eq["rect"], eq.get("text", "").strip()
         if e.width > 30 or e.height > 32 or len(t) > 3:
             continue
+        if re.fullmatch(r"[A-Za-z]{2,3}", t):
+            continue  # letters: a stray script ("ft" of v_t^ft), not an operator — it read "We previously ft showed"
         if prev.get("kind") not in INLINE_MATH_KINDS or nxt.get("kind") not in INLINE_MATH_KINDS:
             continue
         a, b = prev["rect"], nxt["rect"]
