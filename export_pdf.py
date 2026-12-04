@@ -84,6 +84,9 @@ def _rich(text: str, b: dict, scale: float, max_width: float | None = None) -> s
             continue
         out.append(html.escape(text[pos:m.start()]))
         f = math.get(m.group(1))
+        # how far the crop reaches below the formula's baseline (PDF pt); a group image ([img, width])
+        # has none of its own: its lead formula's, which is where that crop's baseline is too
+        drop = f[3] if f and len(f) > 3 else 0.0
         pos = m.end()
         if i + 1 < len(matches):
             after = matches[i + 1]
@@ -94,7 +97,12 @@ def _rich(text: str, b: dict, scale: float, max_width: float | None = None) -> s
             width = f[1] * scale
             if max_width is not None:
                 width = min(width, max_width)
-            out.append(f'<img src="{html.escape(f[0])}" width="{width:.2f}"/>')
+            # MuPDF's Story puts an image's bottom on the baseline: lower it by the crop's drop, scaled
+            # like its width, so the formula's own baseline lands on the text's (verified: Story honours
+            # vertical-align on <img> and does not grow the line box for it)
+            lower = drop * width / f[1] if f[1] else 0.0
+            style = f' style="vertical-align:{-lower:.2f}pt"' if abs(lower) > 0.005 else ""
+            out.append(f'<img src="{html.escape(f[0])}" width="{width:.2f}"{style}/>')
     out.append(html.escape(text[pos:]))
     return "".join(out).replace("\x00", "")
 
