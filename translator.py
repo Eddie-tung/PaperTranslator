@@ -481,12 +481,24 @@ def _batch_text(texts: list[str]) -> str:
     return "\n\n".join(f"[[#{i + 1}]]\n{t}" for i, t in enumerate(texts))
 
 
+# A batch drifts from the rules the further a passage is from the system prompt (bench of 30 paragraphs:
+# from 10 per batch on, "regularization loss" -> 正則化損失, 方差, 添加). The rules are repeated right above the
+# passages; text before the first marker is never part of an item.
+BATCH_REMINDER = (
+    "Reminder for every passage below: keep specialised technical terms in English exactly as written "
+    "(e.g. loss, regularization, metric learning, embedding, intra-class compactness), never a Chinese "
+    "rendering of them; use Taiwan wording, not mainland wording (變異數 not 方差, 加入 not 添加, "
+    "透過 not 通過, 資料 not 數據).")
+
+
 def build_batch_messages(cfg: dict, texts: list[str], title: str, ocr: bool = False) -> list[dict]:
     msgs = build_messages(cfg, "", "paragraph", title, ocr)[:1]  # the system prompt alone
     msgs[0]["content"] += "\n" + BATCH_HINT
     msgs += [{"role": "user", "content": _batch_text([s for s, _ in DEMOS])},
              {"role": "assistant", "content": _batch_text([t for _, t in DEMOS])}]
-    return msgs + [{"role": "user", "content": _batch_text(texts)}]
+    lang = cfg.get("target_lang", "")
+    remind = BATCH_REMINDER + "\n\n" if any(k in lang for k in ("繁", "台", "Traditional")) else ""
+    return msgs + [{"role": "user", "content": remind + _batch_text(texts)}]
 
 
 class BatchSplitter:
