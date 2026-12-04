@@ -76,6 +76,52 @@ async def no_cache_api(request, call_next):
     if request.url.path.startswith("/api/") and "cache-control" not in resp.headers:
         resp.headers["Cache-Control"] = "no-store"
     return resp
+
+# ---------------------------------------------------------------- stall watchdog
+# The page says 連不到翻譯程式 when /api/config takes > 8 s twice — usually not a closed server but a
+# blocked event loop (sync work inside an async handler, a C extension holding the GIL). A thread watches
+# the loop's heartbeat and, on a stall, writes every thread's stack to server.log: the line to fix.
+_loop_beat = [time.monotonic()]
+STALL_S = 1.5
+
+
+async def _loop_ticker():
+    while True:
+        _loop_beat[0] = time.monotonic()
+        await asyncio.sleep(0.25)
+
+
+def _stall_watchdog(loop_thread: int):
+    import sys
+    import threading
+    import traceback
+    reported = None
+    while True:
+        time.sleep(0.5)
+        beat = _loop_beat[0]
+        stall = time.monotonic() - beat
+        if stall < STALL_S or beat == reported:
+            continue
+        reported = beat
+        names = {t.ident: t.name for t in threading.enumerate()}
+        out = [f"[stall {time.strftime('%H:%M:%S')}] event loop blocked {stall:.1f} s"]
+        for tid, frame in sys._current_frames().items():
+            if tid == threading.get_ident():
+                continue
+            stack = traceback.format_stack(frame)[-8:]
+            mark = "  <- event loop" if tid == loop_thread else ""
+            out.append(f"--- thread {names.get(tid, tid)}{mark}\n" + "".join(stack))
+        print("\n".join(out), file=sys.stderr, flush=True)
+
+
+@app.on_event("startup")
+async def _start_watchdog():
+    import threading
+    asyncio.create_task(_loop_ticker())
+    threading.Thread(target=_stall_watchdog, args=(threading.get_ident(),), daemon=True,
+                     name="stall-watchdog").start()
+
+
 cache = tr.Cache(DATA / "cache.sqlite")
 _docs: dict[str, dict] = {}
 _exports: dict[tuple, tuple] = {}  # (doc, mode) -> (translations signature, pdf bytes), oldest first
@@ -261,7 +307,7 @@ async def open_path(req: PathReq):
 
 
 @app.get("/api/daily")
-async def daily(days: int = 14):
+def daily(days: int = 14):  # plain def: runs in a worker thread — it stats / may hash PDFs (~1 s)
     """📬 每日推薦: the papers a daily recommender (paper_digest) pushed, from <daily_dir>/history.json
     ({date: [{title, year, url, bucket, file}]}). No folder / no history file: {"days": []} and the
     button stays hidden."""
@@ -272,8 +318,8 @@ async def daily(days: int = 14):
         return {"days": []}
     try:
         hist = json.loads(hist_file.read_text(encoding="utf-8"))
-    except ValueError:
-        return {"days": []}
+    except (ValueError, OSError):  # caught mid-write by the recommender: the page tries again, keeps its button
+        raise HTTPException(503, "history.json 正在更新")
     library = {d.name for d in DOCS.iterdir() if (d / "blocks.json").exists()}
 
     def item(p: dict) -> dict:
@@ -693,6 +739,17 @@ async def translate(req: TrReq):
 _clients: list[dict] = []  # {"q", "seen": last time it was used, "visible": on screen, "app": in an app window}
 
 
+def _ui_version() -> str:
+    """Changes when a file of the reader (static/) changes. A page open for days keeps its old app.js —
+    the server restarts on its own, the page only reconnects. On a new value it reloads itself."""
+    h = hashlib.sha1()
+    for p in sorted((ROOT / "static").rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            h.update(f"{p.name}|{st.st_size}|{st.st_mtime_ns}".encode())
+    return h.hexdigest()[:12]
+
+
 @app.get("/api/events")
 async def events():
     import uuid
@@ -702,7 +759,7 @@ async def events():
     async def gen():
         try:
             yield "retry: 3000\n\n"
-            yield _sse({"hello": client["id"]})
+            yield _sse({"hello": client["id"], "ui": _ui_version()})
             while True:
                 try:
                     msg = await asyncio.wait_for(client["q"].get(), timeout=25)

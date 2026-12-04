@@ -3,9 +3,11 @@
 
   * the child exits with code 3 (⋯ → 重新啟動, /api/restart): a fresh child at once — loads new code
   * the child exits with code 0 (⚙ → 關閉翻譯程式, /api/shutdown): the supervisor stops too
-  * the child crashes: in a developer copy, wait for the next .py save (a syntax error would only crash
-    again); on a server (PT_WATCH=0), try again after a few seconds, giving up after 5 crashes in a row
-  * a .py file of the project is saved (developer copy only): stop the child, start a fresh one
+  * the child crashes: in a developer copy, try again after 2, 4, 8 … (at most 30) s, or at once on the next
+    .py save — a crash is often passing (port still held); on a server (PT_WATCH=0), try again after a few
+    seconds, giving up after 5 crashes in a row
+  * a .py file the server imports is saved (developer copy only): stop the child, start a fresh one
+    (tools/, migrate_cache.py, build_share.py and this file do not count)
 
 Not uvicorn's own --reload: that one spawns its worker through multiprocessing, which hangs without
 a trace under pythonw.exe (the right-click / .vbs launch) on Windows. A plain subprocess of the
@@ -31,7 +33,10 @@ PARENT_ENV = "PAPER_TRANSLATOR_SUPERVISOR"
 RESTART_CODE = 3  # same as app.RESTART_CODE
 # folders whose .py files are not the app's own code
 SKIP_DIRS = {".venv", "venv", "python", "data", "dist", "models", "__pycache__", ".git", "extension", "static",
-             "client", "deploy"}
+             "client", "deploy", "tools"}
+# .py files the server never imports: saving one must not cut the reader off for a restart (~6 s offline).
+# dev_reload.py itself only matters to the supervisor, which a server restart does not reload anyway.
+SKIP_FILES = {"dev_reload.py", "migrate_cache.py", "build_share.py"}
 
 
 def _enabled() -> bool:
@@ -57,6 +62,8 @@ def _is_code(_change, path: str) -> bool:
     try:
         rel = p.relative_to(ROOT)
     except ValueError:
+        return False
+    if len(rel.parts) == 1 and rel.name in SKIP_FILES:
         return False
     return not (set(rel.parts[:-1]) & SKIP_DIRS)
 
@@ -122,7 +129,7 @@ def maybe_supervise():
         args.insert(-1, "--no-browser")
     watch = _watching()
     _log(f"supervising the server{' and watching ' + str(ROOT) + ' for .py changes' if watch else ''}")
-    crashes, waiting_for_save = 0, False
+    crashes, retry_at, started = 0, None, time.time()
     try:
         changes_iter = watchfiles.watch(ROOT, watch_filter=_is_code, debounce=800, yield_on_timeout=True,
                                         rust_timeout=1000) if watch else None
@@ -132,20 +139,30 @@ def maybe_supervise():
                 names = sorted({Path(p).name for _, p in changes})
                 _log(f"{', '.join(names)} changed: restarting the server")
                 _stop(child)
-                child, crashes, waiting_for_save = start(), 0, False
+                child, crashes, retry_at, started = start(), 0, None, time.time()
+                continue
+            if retry_at is not None:  # a crashed server, waiting to try again (a save starts it sooner)
+                if time.time() >= retry_at:
+                    _log("starting the server again")
+                    child, retry_at, started = start(), None, time.time()
                 continue
             rc = child.poll()
-            if rc is None or waiting_for_save:
+            if rc is None:
                 continue
             if rc == RESTART_CODE:
                 _log("restart requested: starting the server again")
-                child, crashes = start(), 0
+                child, crashes, started = start(), 0, time.time()
             elif rc == 0:
                 _log("the server was shut down: stopping")
                 break
             elif watch:
-                _log(f"the server stopped (exit code {rc}): waiting for the next .py save")
-                waiting_for_save = True
+                # not only "wait for the next save": a crash is often passing (the port still held by the
+                # old server, Errno 10048), and waiting for a save left the reader cut off for minutes.
+                # Try again, less often each time; a server that had been up a while starts a new count.
+                crashes = 1 if time.time() - started > 60 else crashes + 1
+                delay = min(30, 2 ** crashes)
+                _log(f"the server stopped (exit code {rc}): trying again in {delay} s (or at the next .py save)")
+                retry_at = time.time() + delay
             else:
                 crashes += 1
                 if crashes > 5:

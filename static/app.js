@@ -332,9 +332,17 @@ function dayLabel(iso) {
   return (diff === 0 ? "今天" : diff === 1 ? "昨天" : `${d.getMonth() + 1}/${d.getDate()}`) + `（${wd}）`;
 }
 
+// A failed load (server restarting, waking from sleep, history.json being rewritten by the recommender)
+// keeps what is shown and tries again: only a real "no recommender set up" answer hides the button —
+// it used to hide it for good, since nothing but ⚙ 設定 ever asked again.
+let dailyRetry = null;
 async function refreshDaily() {
-  let days = [];
-  try { ({ days } = await api("/api/daily")); } catch {}
+  clearTimeout(dailyRetry);
+  let days;
+  try { ({ days } = await api("/api/daily")); } catch {
+    dailyRetry = setTimeout(refreshDaily, 5000);
+    return;
+  }
   $("#dailyMenu").hidden = !days.length;  // no recommender set up (⚙ 每日推薦資料夾): no button
   const box = $("#dailyList");
   box.replaceChildren();
@@ -1220,11 +1228,17 @@ addEventListener("drop", (e) => {
 // one reader tab: the right-click launcher asks the server to show a paper HERE instead of opening a
 // new browser tab. The page that was used last receives it.
 let clientId = null;
+let uiVersion = null;  // the reader files this page was loaded with (app.py _ui_version)
 function connectEvents() {
   const es = new EventSource("/api/events");
   es.onmessage = (e) => {
     const msg = JSON.parse(e.data);
-    if (msg.hello) { clientId = msg.hello; markActive(document.hasFocus()); }
+    if (msg.hello) {
+      // reconnected to a server with newer reader files: load them (the paper and scroll position come back)
+      if (msg.ui && uiVersion && msg.ui !== uiVersion) { location.reload(); return; }
+      uiVersion = uiVersion || msg.ui;
+      clientId = msg.hello; markActive(document.hasFocus());
+    }
     if (msg.parsing) trackJob(msg.parsing.job, msg.parsing.name);  // e.g. a PDF opened from the right-click menu
     if (msg.show) {
       refreshLibrary();
@@ -1256,7 +1270,12 @@ function flashTitle() {  // the browser may not bring the tab to the front; make
     if (++n > 9 || document.hasFocus()) { clearInterval(t); document.title = orig; }
   }, 700);
 }
-addEventListener("focus", () => markActive());
+let dailyAt = 0;
+addEventListener("focus", () => {
+  markActive();
+  // the window can stay open for days: pick up today's push (and a button hidden by an old failure)
+  if (Date.now() - dailyAt > 60000 && !$("#dailyMenu").open) { dailyAt = Date.now(); refreshDaily(); }
+});
 document.addEventListener("visibilitychange", () => markActive(!document.hidden));
 connectEvents();
 
@@ -1380,17 +1399,27 @@ async function restartServer() {
 }
 
 // a quiet check every 10 s: when the server stops answering, say so instead of failing silently
+let missedBeats = 0;
 async function heartbeat() {
   if (connBusy) return;
   let ok = false;
-  try { ok = (await fetch("/api/config", { cache: "no-store", signal: AbortSignal.timeout(5000) })).ok; } catch {}
-  if (!ok && !connDown) {
+  try { ok = (await fetch("/api/config", { cache: "no-store", signal: AbortSignal.timeout(8000) })).ok; } catch {}
+  // one slow answer is a busy server, not a closed one: say 連不到 only after two misses in a row
+  missedBeats = ok ? 0 : missedBeats + 1;
+  if (missedBeats >= 2 && !connDown) {
     connDown = true;
-    showConn(serverInfo.remote ? "與伺服器的連線中斷，正在自動重新連線…" : "連不到翻譯程式（它可能被關掉了）", serverInfo.remote);
+    showConn(serverInfo.remote ? "與伺服器的連線中斷，正在自動重新連線…" : "連不到翻譯程式（它可能被關掉了）：從開始選單開「Paper 雙語閱讀」，這頁會自己接上", serverInfo.remote);
   } else if (ok && connDown) {
     connDown = false;
     showConn("");
     toast("已重新連上");
+    // whatever failed to load while the server was away (a page opened / reloaded meanwhile shows an
+    // empty side bar and no paper): load it now instead of leaving the page half empty
+    loadConfig().catch(() => {});
+    refreshLibrary().catch(() => {});
+    refreshDaily();
+    const last = store.get("lastDoc", null);
+    if (!doc && last) openDoc(last).catch(() => {});
   }
 }
 

@@ -2,6 +2,7 @@
 with a SQLite cache so a paragraph is only ever translated once per (model, language, prompt)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -426,6 +427,22 @@ async def stream_anchored(cfg: dict, text: str, kind: str, title: str, *, ocr: b
                 yield chunk
 
 
+_clients: dict = {}  # event loop -> its httpx.AsyncClient
+
+
+def _http() -> httpx.AsyncClient:
+    """One client per event loop, kept: creating an AsyncClient loads the SSL certificates synchronously
+    (0.3–0.5 s on Windows), and that froze the whole server — one client per sentence of a formula-dense
+    paragraph, three paragraphs at once, stacked up to the page's 5 s check saying 連不到翻譯程式."""
+    loop = asyncio.get_running_loop()
+    c = _clients.get(loop)
+    if c is None or c.is_closed:
+        for old in [k for k in _clients if k.is_closed()]:  # asyncio.run() in scripts: one loop each
+            del _clients[old]
+        c = _clients[loop] = httpx.AsyncClient()
+    return c
+
+
 async def stream_translation(cfg: dict, text: str, kind: str = "paragraph", title: str = "",
                              ocr: bool = False) -> AsyncIterator[str]:
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
@@ -446,33 +463,31 @@ async def stream_translation(cfg: dict, text: str, kind: str = "paragraph", titl
 
     tf = ThinkFilter()
     timeout = httpx.Timeout(connect=10, read=float(cfg.get("timeout", 180)), write=30, pool=30)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        async with client.stream("POST", url, json=body, headers=headers) as r:
-            if r.status_code != 200:
-                msg = (await r.aread()).decode("utf-8", "replace")[:500]
-                raise RuntimeError(f"LLM HTTP {r.status_code}: {msg}")
-            async for line in r.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    delta = json.loads(data)["choices"][0].get("delta", {})
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    continue
-                piece = delta.get("content") or ""  # ignore reasoning_content / reasoning fields
-                if piece:
-                    out = tf.feed(piece)
-                    if out:
-                        yield out
+    async with _http().stream("POST", url, json=body, headers=headers, timeout=timeout) as r:
+        if r.status_code != 200:
+            msg = (await r.aread()).decode("utf-8", "replace")[:500]
+            raise RuntimeError(f"LLM HTTP {r.status_code}: {msg}")
+        async for line in r.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                delta = json.loads(data)["choices"][0].get("delta", {})
+            except (json.JSONDecodeError, KeyError, IndexError):
+                continue
+            piece = delta.get("content") or ""  # ignore reasoning_content / reasoning fields
+            if piece:
+                out = tf.feed(piece)
+                if out:
+                    yield out
     if not tf.inside and tf.buf:  # a trailing "<" held back in case it started a tag
         yield tf.buf
 
 
 async def list_models(cfg: dict) -> list[str]:
     headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
-    async with httpx.AsyncClient(timeout=8) as client:
-        r = await client.get(cfg["base_url"].rstrip("/") + "/models", headers=headers)
-        r.raise_for_status()
-        return sorted(m["id"] for m in r.json().get("data", []))
+    r = await _http().get(cfg["base_url"].rstrip("/") + "/models", headers=headers, timeout=8)
+    r.raise_for_status()
+    return sorted(m["id"] for m in r.json().get("data", []))
