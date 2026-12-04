@@ -19,8 +19,12 @@ import pymupdf
 import layout
 import rules
 
-# "Figure 1:" / "Fig. 2." / "TABLE III" are captions; "Figure 1 shows ..." is body text
-CAPTION_RE = re.compile(r"^\s*((fig\.?|figure|table|tab\.|algorithm)\s*[0-9IVX]+\s*[:.|]|(?-i:TABLE\s+[0-9IVX]+\b))", re.I)
+# "Figure 1:" / "Fig. 2." / "TABLE III" are captions; "Figure 1 shows ..." is body text. Sub-figure labels
+# set on the caption's first line come out in front of it ("(a) Colored by source ID (b) Colored by speaker
+# ID Figure 2: ..."): two or more, short, without sentence punctuation — as body text it was merged into the
+# paragraph running past the figure
+CAPTION_RE = re.compile(r"^\s*(?:(?:\([a-h]\)\s*[^().:;]{1,50}?\s+){2,6})?"
+                        r"((fig\.?|figure|table|tab\.|algorithm)\s*[0-9IVX]+\s*[:.|]|(?-i:TABLE\s+[0-9IVX]+\b))", re.I)
 FRONT_END_RE = re.compile(r"^\s*(abstract|index terms|keywords|\d?\.?\s*introduction)\b", re.I)
 NUM_HEADING_RE = re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|([A-H]\.))\s+\S")
 # stricter: a short section number followed by a Capitalised word
