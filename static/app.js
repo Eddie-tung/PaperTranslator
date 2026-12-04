@@ -1077,8 +1077,8 @@ function updateProgress() {
 
 // Called after every progress change with the number of paragraphs still untranslated. While 原版面 /
 // 對照 is open (PDF_MODES[store.get("mode")] && doc), showPdfView() regenerates the PDF from the newest
-// translations (~10 s, then the frame reloads at page 1). Today it only happens when the user clicks again.
-// Refresh once, at the moment the last paragraph arrives: one ~10 s rebuild instead of interrupting
+// translations (~2 s, then the frame reloads at page 1). Today it only happens when the user clicks again.
+// Refresh once, at the moment the last paragraph arrives: one rebuild instead of interrupting
 // the reader after every paragraph. Opening another paper resets lastLeft (render -> 0 or the new count).
 let lastLeft = null;
 function refreshPdfWhenTranslated(left) {
@@ -1263,13 +1263,17 @@ function showPdfView() {
   // on-screen-first translation queue keep working, and switching back is instant
   document.documentElement.classList.toggle("pdf-mode", on);
   $("#pdfView").hidden = !on;
-  if (!on) { pdfSeq++; $("#pdfFrame").removeAttribute("src"); return; }
-  const url = `/api/docs/${doc.id}/export?mode=${layout}&inline=1`, note = $("#pdfNote");
+  // leaving keeps the frame's PDF (hidden): coming back to the same view shows it at once, and at the
+  // page it was left on when the server says no translation changed meanwhile (X-Export-Sig)
+  if (!on) { pdfSeq++; return; }
+  const url = `/api/docs/${doc.id}/export?mode=${layout}&inline=1`, note = $("#pdfNote"), frame = $("#pdfFrame");
   const seq = ++pdfSeq;
   $("#pdfTitle").textContent = (preview ? "匯出預覽：" : "") + EXPORTS[layout];
   $("#pdfClose").hidden = !preview;  // 原版面 / 對照 are left with the reading-mode buttons
-  if (!($("#pdfFrame").getAttribute("src") || "").startsWith(url)) $("#pdfFrame").removeAttribute("src");
-  note.dataset.state = "busy"; note.className = ""; note.textContent = "產生 PDF 中…（第一次約 10 秒）";
+  const same = (frame.getAttribute("src") || "").startsWith(url + "&");
+  if (!same) { frame.removeAttribute("src"); delete frame.dataset.sig; }
+  note.dataset.state = "busy"; note.className = "";
+  note.textContent = same ? "更新 PDF 中…（先顯示上次的版本）" : "產生 PDF 中…";
   $("#pdfDownload").disabled = true;
   // the PDF viewer fires "load" before the server has answered, so make the PDF first (the server keeps
   // it), then point the frame at the same URL: it gets the kept copy at once, with the paper's file name
@@ -1277,7 +1281,11 @@ function showPdfView() {
     if (!r.ok) throw new Error(r.status);
     if (seq !== pdfSeq) return;  // another view / paper was picked meanwhile
     note.dataset.state = "";
-    $("#pdfFrame").src = `${url}&t=${Date.now()}`;
+    const sig = r.headers.get("X-Export-Sig");
+    if (!(sig && frame.dataset.sig === sig && frame.getAttribute("src"))) {
+      frame.src = `${url}&t=${Date.now()}`;
+      if (sig) frame.dataset.sig = sig; else delete frame.dataset.sig;
+    }
     updatePdfBar();
   }).catch((e) => {
     if (seq !== pdfSeq) return;

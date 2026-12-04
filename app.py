@@ -550,7 +550,7 @@ async def export_doc(doc_id: str, mode: str = "reader", inline: int = 0):
     if left and not inline:
         raise HTTPException(409, f"還有 {left} 段沒翻譯，全部翻譯完才能匯出")
     font = load_config().get("cjk_font", "noto-sans")  # same face the user reads with
-    # a PDF takes ~10 s to lay out: switching to 原版面 / 對照 again reuses it while no translation changed
+    # a PDF takes a few seconds to lay out: switching to 原版面 / 對照 again reuses it while no translation changed
     sig = hashlib.sha1(json.dumps([font, [(b.get("id"), b.get("tr"), b.get("img")) for b in blocks]], ensure_ascii=False)
                        .encode("utf-8")).hexdigest()
     key = (doc_id, mode)
@@ -571,7 +571,8 @@ async def export_doc(doc_id: str, mode: str = "reader", inline: int = 0):
     name = f"{stem}_{labels[mode]}.pdf"
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}",
-                             "Cache-Control": "no-store"})  # translations keep arriving
+                             "Cache-Control": "no-store",  # translations keep arriving
+                             "X-Export-Sig": sig})  # unchanged: the reader keeps the PDF it shows (and its page)
 
 
 class ImageEdit(BaseModel):

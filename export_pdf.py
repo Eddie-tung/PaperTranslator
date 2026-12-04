@@ -29,23 +29,66 @@ FACES = {
 BREAKS = "。，；：、）)」 ,;:"
 
 
-def _font_css(choice: str = "noto-sans") -> tuple[pymupdf.Archive | None, str]:
+def _font_css(choice: str = "noto-sans", text: str | None = None) -> tuple[pymupdf.Archive | None, str]:
     """Archive + @font-face rules for family `cjk`. A bold face is declared only when one exists,
-    otherwise MuPDF fakes bold with a fallback font that has no CJK glyphs."""
+    otherwise MuPDF fakes bold with a fallback font that has no CJK glyphs.
+    text: every character that will be typeset. MuPDF loads the font file anew for every Story it lays
+    out (~30 ms for the 7-20 MB CJK files, whatever the text's length), and the translated export lays
+    out a few hundred; a font cut down to these characters loads in well under 1 ms."""
     faces = FACES.get(choice)
     if faces and all((LOCAL_FONTS / f).exists() for f in faces):
         reg, bold = faces
-        return pymupdf.Archive(str(LOCAL_FONTS)), (
-            f"@font-face {{font-family: cjk; src: url({reg});}}\n"
-            f"@font-face {{font-family: cjk; font-weight: bold; src: url({bold});}}\n")
-    for name in CJK_FONTS:  # no bold JhengHei file: map bold to the same face instead of a non-CJK fallback
-        if (FONT_DIR / name).exists():
-            return pymupdf.Archive(str(FONT_DIR)), (
-                f"@font-face {{font-family: cjk; src: url({name});}}\n"
-                f"@font-face {{font-family: cjk; font-weight: bold; src: url({name});}}\n")
-    if choice != "noto-sans":  # JhengHei picked on macOS / Linux: the bundled Noto Sans instead
-        return _font_css("noto-sans")
-    return None, ""  # MuPDF falls back to its built-in CJK font
+        folder = LOCAL_FONTS
+    else:
+        # no bold JhengHei file: map bold to the same face instead of a non-CJK fallback
+        reg = bold = next((name for name in CJK_FONTS if (FONT_DIR / name).exists()), None)
+        folder = FONT_DIR
+        if reg is None:
+            if choice != "noto-sans":  # JhengHei picked on macOS / Linux: the bundled Noto Sans instead
+                return _font_css("noto-sans", text)
+            return None, ""  # MuPDF falls back to its built-in CJK font
+    css = (f"@font-face {{font-family: cjk; src: url({reg});}}\n"
+           f"@font-face {{font-family: cjk; font-weight: bold; src: url({bold});}}\n")
+    if text is not None:
+        small = {name: _subset(folder / name, text) for name in {reg, bold}}
+        if all(small.values()):
+            archive = pymupdf.Archive()
+            for name, data in small.items():
+                archive.add((data, name))
+            return archive, css
+    return pymupdf.Archive(str(folder)), css
+
+
+def _subset(path: Path, text: str) -> bytes | None:
+    """The font with only the glyphs `text` (plus ASCII) needs; None when fontTools is missing or fails
+    (the whole file is used then: slower, same result)."""
+    try:
+        import io
+        import logging
+        from fontTools import subset
+        logging.getLogger("fontTools").setLevel(logging.ERROR)  # "MERG NOT subset; dropped" (JhengHei) is harmless
+        from fontTools.ttLib import TTFont
+        # a .ttc: its first face, as MuPDF's url() takes; the font's own bounding box is kept (MuPDF places
+        # lines by it for some faces, e.g. JhengHei), not recomputed from the glyphs that are left
+        font = TTFont(path, fontNumber=0, recalcBBoxes=False, recalcTimestamp=False)
+        opts = subset.Options()
+        opts.layout_features = ["*"]  # keep kerning / ligatures etc. as MuPDF would find them
+        opts.legacy_kern = True  # JhengHei kerns its Latin letters with the old 'kern' table
+        opts.name_IDs = ["*"]
+        opts.notdef_outline = True
+        opts.recalc_bounds = False
+        opts.ignore_missing_unicodes = True
+        sub = subset.Subsetter(opts)
+        # the ff / fi / fl ligatures keep their own code points: copied text says "ﬀ" as before, not a
+        # character the ligature glyph happens to share
+        extra = {chr(c) for c in range(32, 127)} | {chr(c) for c in range(0xFB00, 0xFB07)}
+        sub.populate(text="".join(sorted(set(text) | extra)))
+        sub.subset(font)
+        buf = io.BytesIO()
+        font.save(buf)
+        return buf.getvalue()
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- reader-style export
@@ -72,8 +115,20 @@ h2.tr {{ font-size: 11.5pt; margin: 0 0 4pt 0; }}
 TOKEN_RE = re.compile(r"⟦(\d+)⟧")
 
 
-def _rich(text: str, b: dict, scale: float, max_width: float | None = None) -> str:
-    """Escape text and turn ⟦n⟧ formula tokens into inline images, sized like the paper's formulas."""
+PLACEHOLDER = "_formula_slot.svg"  # an empty SVG: invisible (MuPDF drew a transparent PNG black)
+
+
+def _slot_archive(archive: pymupdf.Archive) -> pymupdf.Archive:
+    archive.add((b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>', PLACEHOLDER))
+    return archive
+
+
+def _rich(text: str, b: dict, scale: float, max_width: float | None = None, defer: list | None = None) -> str:
+    """Escape text and turn ⟦n⟧ formula tokens into inline images, sized like the paper's formulas.
+    defer: a list to collect the formulas in; each becomes a transparent slot of its width and 1 pt high,
+    and _draw_formulas puts the image there afterwards. MuPDF's Story pushes the baseline of a line down
+    by about 0.4 pt per pt that an image is taller than the text (vertical-align moves the image, never
+    that), so lines with a formula stood lower than the rest of their paragraph."""
     math = b.get("math") or {}
     groups = b.get("math_groups") or {}
     out = []
@@ -101,10 +156,42 @@ def _rich(text: str, b: dict, scale: float, max_width: float | None = None) -> s
             # like its width, so the formula's own baseline lands on the text's (verified: Story honours
             # vertical-align on <img> and does not grow the line box for it)
             lower = drop * width / f[1] if f[1] else 0.0
+            if defer is not None:
+                defer.append(dict(src=f[0], width=width, lower=lower))
+                out.append(f'<img src="{PLACEHOLDER}" width="{width:.2f}" height="1"/>')
+                continue
             style = f' style="vertical-align:{-lower:.2f}pt"' if abs(lower) > 0.005 else ""
             out.append(f'<img src="{html.escape(f[0])}" width="{width:.2f}"{style}/>')
     out.append(html.escape(text[pos:]))
     return "".join(out).replace("\x00", "")
+
+
+_ratios: dict[str, float] = {}
+
+
+def _draw_formulas(page: pymupdf.Page, box: pymupdf.Rect, markup: str, css: str, archive,
+                   formulas: list[dict], doc_dir: Path):
+    """Draw the formula images deferred by _rich into their slots. Where the slots are: the same box laid
+    out on a scratch page of the same size (the page's own image list shows only the first htmlbox's
+    images). Each image sits with its crop's baseline on the line's (a slot's bottom), scaled like the
+    slot if the box shrank."""
+    scratch = pymupdf.open()
+    sp = scratch.new_page(width=page.rect.width, height=page.rect.height)
+    sp.insert_htmlbox(box, markup, css=css, archive=archive, scale_low=0)
+    slots = [i["bbox"] for i in sp.get_image_info()]
+    if len(slots) != len(formulas):  # never expected; drawing them shifted would be worse than not
+        return
+    for f, bbox in zip(formulas, slots):
+        path = doc_dir / f["src"]
+        if str(path) not in _ratios:
+            pix = pymupdf.Pixmap(str(path))
+            _ratios[str(path)] = pix.height / max(pix.width, 1)
+        r = pymupdf.Rect(bbox)
+        k = r.width / f["width"] if f["width"] else 1.0
+        lower = f["lower"] * k
+        h = r.width * _ratios[str(path)]
+        page.insert_image(pymupdf.Rect(r.x0, r.y1 + lower - h, r.x1, r.y1 + lower), filename=str(path),
+                          keep_proportion=False)
 
 
 def _reader_html(blocks: list[dict], content_width: float, only_tr: bool, body_size: float = 10.0) -> str:
@@ -328,6 +415,93 @@ def _overlaps_equation(parts: list, regions: dict[int, list[pymupdf.Rect]]) -> b
     return False
 
 
+def _merge_parts(parts: list) -> list:
+    """Consecutive parts of a paragraph that overlap on the page (one line in both: a tall inline formula
+    stretched a piece's box) become one. Overlapping parts are laid out as separate stretches, each from
+    its own top — the Chinese of one was written over the next."""
+    out: list = []
+    for p in parts:
+        q = out[-1] if out else None
+        if q is not None and q[0] == p[0] and p[2] < q[4] - 1 and \
+                _x_overlap(pymupdf.Rect(q[1:5]), pymupdf.Rect(p[1:5])) > 0.5 * min(p[3] - p[1], q[3] - q[1]):
+            out[-1] = [q[0], min(q[1], p[1]), min(q[2], p[2]), max(q[3], p[3]), max(q[4], p[4]),
+                       q[5] + p[5], max(q[6], p[6])]
+        else:
+            out.append(list(p))
+    return out
+
+
+def _clear_equations(parts: list, regions: dict[int, list[pymupdf.Rect]]) -> tuple[list, list[tuple]] | None:
+    """A paragraph whose first or last line has a display equation at its side ("... coefficient and
+    M = max(0, …)"): the text goes above / below that line and the English beside the equation is only
+    erased. Returns (parts for the text, (page, rect) to erase), or None when an equation sits elsewhere."""
+    new, erase = [], []
+    for p in parts:
+        r = pymupdf.Rect(p[1:5])
+        hits = [e for e in regions.get(p[0], []) if (r & e).width >= 8
+                and (r & e).height >= max(2.5, e.height * 0.3)]
+        for e in hits:
+            if e.x0 > r.x0 + 20 and e.y0 > r.y0 + 0.5 * r.height:  # at the end of the last line
+                erase.append((p[0], pymupdf.Rect(r.x0, e.y0, e.x0 - 4, r.y1)))
+                r = pymupdf.Rect(r.x0, r.y0, r.x1, e.y0)
+            elif e.x1 < r.x1 - 20 and e.y1 < r.y0 + 0.5 * r.height:  # at the start of the first line
+                erase.append((p[0], pymupdf.Rect(e.x1 + 4, r.y0, r.x1, e.y1)))
+                r = pymupdf.Rect(r.x0, e.y1, r.x1, r.y1)
+            else:
+                return None
+        if r.height < 4:
+            return None
+        new.append([p[0], r.x0, r.y0, r.x1, r.y1, *p[5:]])
+    return new, erase
+
+
+def _plan_blocks(blocks: list[dict], equations: dict[int, list[pymupdf.Rect]], doc_dir: Path) -> dict:
+    """id(block) -> (parts, extra (page, rect) to erase, usable: written in Chinese). A block is kept in
+    English when erasing it would erase a separate equation, when a cached formula image is missing, and
+    when what it erases reaches into text that stays in English: a paragraph the parser cut around inline
+    displays overlaps its neighbours by a line, and erasing one cut "The hyperbolic di|stance" in half."""
+    plan = {}
+    for b in blocks:
+        tr, parts = b.get("tr"), b.get("parts")
+        erase: list[tuple] = []
+        if b["kind"] == "paragraph" and parts:
+            parts = _merge_parts(parts)
+            if tr and _overlaps_equation(parts, equations):
+                cleared = _clear_equations(parts, equations)
+                if cleared:
+                    parts, erase = cleared
+        usable = bool(tr and parts) and not _keep_original(b["text"], tr) and not _overlaps_equation(parts, equations)
+        if usable:
+            math = b.get("math") or {}
+            usable = all(t in math and (doc_dir / math[t][0]).is_file() for t in TOKEN_RE.findall(tr))
+        plan[id(b)] = (parts, erase, usable)
+
+    def cuts(a: pymupdf.Rect, k: pymupdf.Rect) -> bool:
+        s = a & k
+        return s.width >= 8 and s.height >= 2.5
+
+    changed = True
+    while changed:  # demoting one block can make its neighbour's erase reach English text in turn
+        changed = False
+        kept: dict[int, list[pymupdf.Rect]] = {}
+        for b in blocks:
+            parts, _, usable = plan[id(b)]
+            # running text only: an author / affiliation block's box can span half the first page
+            if not usable and b["kind"] in ("paragraph", "heading", "caption", "footnote", "title"):
+                for p in parts or []:
+                    kept.setdefault(p[0], []).append(pymupdf.Rect(p[1:5]))
+        for b in blocks:
+            parts, erase, usable = plan[id(b)]
+            if not usable:
+                continue
+            area = [(p[0], pymupdf.Rect(p[1:5])) for p in parts] + list(erase)
+            if any(cuts(r, k) for pno, r in area for k in kept.get(pno, [])):
+                merged = _merge_parts(b["parts"]) if b["kind"] == "paragraph" else b["parts"]
+                plan[id(b)] = (merged, [], False)
+                changed = True
+    return plan
+
+
 def _fills(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, tuple]]:
     """Visible filled shapes of a page, smallest first (the innermost background wins)."""
     try:
@@ -398,7 +572,7 @@ class _Probe:
         """(box height the htmlbox needs, visual bottom of the text below the box top)."""
         key = (text, block.get("id"), round(width, 1), round(size, 2))
         if key not in self.cache:
-            markup = _rich(text, block, size / max(orig, 1), width - 2)
+            markup = _rich(text, block, size / max(orig, 1), width - 2, defer=[])  # slots, as written
             need = self._filled(f"<p>{markup}</p>", width, size)
             self.cache[key] = (need, max(0.0, need - self.tail * size))
         return self.cache[key]
@@ -432,13 +606,25 @@ def _same_column(a: pymupdf.Rect, b: pymupdf.Rect) -> bool:
     return _x_overlap(a, b) >= 0.5 * min(a.width, b.width)
 
 
+def _gap(a: dict, b: dict) -> float:
+    """Space between two consecutive items. Overlapping English-kept pieces (a paragraph the parser cut
+    around inline displays: each piece overlaps the next by a line) keep their overlap, so they move as
+    one and the text stays whole; anything else never overlaps."""
+    g = b["rect"].y0 - a["rect"].y1
+    return g if g < 0 and a["type"] == b["type"] == "rigid" else max(0.0, g)
+
+
 def _segments(items: list[dict], anchors: dict[int, list[pymupdf.Rect]]) -> list[list[dict]]:
-    """Runs of consecutive flowing items (reading order) in one column with no anchor between them."""
+    """Runs of consecutive flowing items (reading order) in one column with no anchor between them.
+    English-kept pieces that overlap the one before them join it: as separate stretches the first moved
+    up to the Chinese above it and the rest stayed, leaving a hole in the middle of the paragraph."""
     segs: list[list[dict]] = []
     for it in items:
         prev = segs[-1][-1] if segs else None
+        overlapping_rigid = prev is not None and prev["type"] == it["type"] == "rigid" \
+            and prev["rect"].y0 - 2 <= it["rect"].y0 < prev["rect"].y1
         if prev is not None and prev["pno"] == it["pno"] and _same_column(prev["rect"], it["rect"]) \
-                and prev["rect"].y1 <= it["rect"].y0 + 2:
+                and (prev["rect"].y1 <= it["rect"].y0 + 2 or overlapping_rigid):
             between = any(_x_overlap(a, it["rect"]) > 0.3 * min(it["rect"].width, max(a.width, 1))
                           and a.y0 >= prev["rect"].y1 - 2 and a.y1 <= it["rect"].y0 + 2
                           for a in anchors.get(it["pno"], []))
@@ -481,7 +667,7 @@ def _layout(seg: list[dict], limit: float, probe: _Probe, scale: float = 1.0) ->
             heights.append(it["off"] + bottom)  # visual bottom, measured from the English top
         else:
             heights.append(it["rect"].height)
-    gaps = [max(0.0, b["rect"].y0 - a["rect"].y1) for a, b in zip(seg, seg[1:])]
+    gaps = [_gap(a, b) for a, b in zip(seg, seg[1:])]
     used = sum(heights) + sum(gaps)
     return seg[0]["rect"].y0 + used - limit, heights
 
@@ -490,9 +676,9 @@ def _place(seg: list[dict], limit: float, probe: _Probe) -> dict:
     """Final y of every item of the stretch (it["y"], English-top equivalent) and the font scale used."""
     over, heights = _layout(seg, limit, probe)
     room = -over  # spare height with the paper's own gaps, before anything is widened or squeezed
-    gaps = [max(0.0, b["rect"].y0 - a["rect"].y1) for a, b in zip(seg, seg[1:])]
+    gaps = [_gap(a, b) for a, b in zip(seg, seg[1:])]
     body = next((it["size"] for it in seg if it["type"] == "text"), 9.0)
-    floors = [max(g * MIN_GAP_RATIO, min(g, 0.3 * body)) for g in gaps]
+    floors = [g if g < 0 else max(g * MIN_GAP_RATIO, min(g, 0.3 * body)) for g in gaps]  # an overlap stays
     # papers that mark a new paragraph by indenting have ~no gap; the Chinese has no indent, so two
     # paragraphs would run together: give them a small gap when the stretch has the room
     line = 1.25 * body  # one Chinese line (the line-height of _box_css)
@@ -636,9 +822,10 @@ def _reflow(flow: list[dict], anchors: dict[int, list[pymupdf.Rect]], probe: _Pr
 def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto-sans", *,
                      assets_dir: str | Path | None = None, reflow: bool = True) -> pymupdf.Document:
     doc = pymupdf.open(pdf_path)
-    font_archive, font_face = _font_css(font)
+    # every character typeset below comes from a translation (the probes measure with 中文)
+    font_archive, font_face = _font_css(font, "中文" + "".join(b.get("tr") or "" for b in blocks))
     doc_dir = Path(assets_dir) if assets_dir is not None else Path(pdf_path).parent
-    archive = pymupdf.Archive(str(doc_dir))
+    archive = _slot_archive(pymupdf.Archive(str(doc_dir)))
     if font_archive is not None:
         archive.add(font_archive)
     # body text spans per page: where the columns are (to widen headings into the free space)
@@ -664,14 +851,10 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
     flow: list[dict] = []  # reflow: paragraphs / equations / English-kept text, in reading order
     anchors: dict[int, list[pymupdf.Rect]] = {}  # reflow: what stays where it is
     paragraphs: list[list[dict]] = []  # reflow: the pieces of each translated paragraph
+    plan = _plan_blocks(blocks, equations, doc_dir)
     for b in blocks:
-        tr, parts = b.get("tr"), b.get("parts")
-        # keep the original when redaction would erase a separate equation, and when a cached formula
-        # image is unavailable
-        usable = bool(tr and parts) and not _keep_original(b["text"], tr) and not _overlaps_equation(parts, equations)
-        if usable:
-            math = b.get("math") or {}
-            usable = all(t in math and (doc_dir / math[t][0]).is_file() for t in TOKEN_RE.findall(tr))
+        tr = b.get("tr")
+        parts, erase, usable = plan[id(b)]
         if reflow:
             if b["kind"] == "equation" and b.get("box"):
                 pno, *coords = b["box"]
@@ -693,6 +876,8 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         block = {**b, "math_groups": groups} if b.get("math_groups") else b
         for p in parts:
             redact.setdefault(p[0], []).append(pymupdf.Rect(p[1:5]))
+        for pno, r in erase:
+            redact.setdefault(pno, []).append(r)
         if b["kind"] in ("heading", "title"):
             # the whole heading / title in one box on its first page, widened to its column (the title:
             # to the page, symmetric about its centre), never split by lines; the Chinese is shorter, so a
@@ -752,7 +937,7 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         s = level_size[w["level"]]
         w["box"] = _one_line_box(w["x0"], w["rect"].y0, w["x1"], s, w["rect"].height)
         pg = probe.new_page(width=doc[0].rect.width, height=doc[0].rect.height)
-        markup = _rich(w["text"], w["block"], s / max(w["orig"], 1), w["box"].width - 2)
+        markup = _rich(w["text"], w["block"], s / max(w["orig"], 1), w["box"].width - 2, defer=[])
         _, scale = pg.insert_htmlbox(w["box"], f"<p>{markup}</p>",
                                      css=_box_css(font_face, s, True), archive=archive, scale_low=0)
         w["scale"] = scale
@@ -777,7 +962,12 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
             r = it["rect"]
             if it["type"] == "rigid":
                 if abs(it["y"] - r.y0) > 0.3:
-                    moves.setdefault(it["pno"], []).append((r, it["y"] - r.y0))
+                    dy, pm = it["y"] - r.y0, moves.setdefault(it["pno"], [])
+                    # overlapping pieces moved alike: one clip, or the line they share is drawn twice (bold)
+                    if pm and abs(pm[-1][1] - dy) < 0.3 and (pm[-1][0] & r).height > 0:
+                        pm[-1] = (pm[-1][0] | r, dy)
+                    else:
+                        pm.append((r, dy))
             elif it["text"]:
                 top = it["y"] + it["off"]
                 writes.setdefault(it["pno"], []).append(dict(
@@ -804,12 +994,14 @@ def build_translated(pdf_path: str | Path, blocks: list[dict], font: str = "noto
         for w in writes.get(pno, []):
             # scale_low=0 still lets a long paragraph (or a heading wider than its column) shrink to fit
             scale = w["size"] / w.get("orig", w["size"] / 0.95)
-            markup = _rich(w["text"], w["block"], scale, w["box"].width - 2)
-            spare, _ = page.insert_htmlbox(w["box"], f"<p>{markup}</p>",
-                                           css=_box_css(font_face, w["size"], w["bold"], w.get("align", "left")),
-                                           archive=archive, scale_low=0)
+            formulas: list[dict] = []
+            markup = _rich(w["text"], w["block"], scale, w["box"].width - 2, defer=formulas)
+            css = _box_css(font_face, w["size"], w["bold"], w.get("align", "left"))
+            spare, _ = page.insert_htmlbox(w["box"], f"<p>{markup}</p>", css=css, archive=archive, scale_low=0)
             if spare < 0:
                 raise ValueError(f"Could not fit translated block {w['block'].get('id')} on PDF page {pno + 1}")
+            if formulas:
+                _draw_formulas(page, w["box"], f"<p>{markup}</p>", css, archive, formulas, doc_dir)
     if writes:
         doc.subset_fonts()  # embed only the glyphs used — the full CJK font is ~20 MB per copy
     return doc
