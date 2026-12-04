@@ -1107,18 +1107,91 @@ function applyFont(name) {
   }
   document.documentElement.style.setProperty("--font-read", f.css);
 }
-async function loadConfig() { cfg = await api("/api/config"); applyFont(cfg.cjk_font); }
+async function loadConfig() { cfg = await api("/api/config"); applyFont(cfg.cjk_font); renderProfiles(); }
 
-function openSettings() {
+function fillSettings() {
   const f = $("#settingsForm");
   for (const [k, v] of Object.entries(cfg)) {
     const el = f.elements[k];
     if (!el) continue;
     if (el.type === "checkbox") el.checked = !!v; else el.value = v ?? "";
   }
+  fillProfileSel();
   $("#testMsg").textContent = "";
+}
+
+function fillProfileSel() {
+  const sel = $("#profileSel");
+  sel.replaceChildren(...Object.keys(cfg.profiles || {}).map((n) => Object.assign(h("option"), { value: n, textContent: n })));
+  sel.value = cfg.profile;
+  $("#settingsForm").elements.profile.value = cfg.profile;
+  $("#profileDel").disabled = sel.options.length < 2;
+}
+
+function openSettings() {
+  fillSettings();
   $("#settings").showModal();
 }
+
+// ------------------------------------------------------------------ translation service profiles
+// 🤖 in the bar: switch between saved services (lab Ollama, Gemini …) without retyping URL / key / model.
+// Translations already made stay on screen (the cache's "latest" table is per text, not per model);
+// paragraphs still to translate go to the newly chosen service.
+function renderProfiles() {
+  const names = Object.keys(cfg.profiles || {});
+  $("#profileMenu").hidden = names.length < 2;
+  $("#profileLbl").textContent = " " + (cfg.profile || "");
+  $("#profileList").replaceChildren(...names.map((n) => {
+    const a = h("a", n === cfg.profile ? "on" : "");
+    a.textContent = n;
+    a.onclick = () => { $("#profileMenu").open = false; useProfile(n); };
+    return a;
+  }));
+}
+
+async function useProfile(name) {
+  if (name === cfg.profile) return;
+  cfg = await api("/api/profile/use", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+  });
+  renderProfiles();
+  toast(`翻譯服務：${name}（${cfg.model}）`);
+  pump();  // a larger batch size / concurrency applies right away
+}
+
+$("#profileSel").onchange = async (e) => {
+  const name = e.target.value;
+  if (!cfg.profiles[name]) {  // a new one not saved yet: the form keeps what it shows
+    $("#settingsForm").elements.profile.value = name;
+    return;
+  }
+  await useProfile(name);
+  fillSettings();  // (edits not saved yet in the form are dropped, as when switching pages)
+};
+
+$("#profileNew").onclick = () => {
+  const name = (prompt("新設定檔名稱（例如 Gemini、Groq）：") || "").trim().slice(0, 40);
+  if (!name) return;
+  if (cfg.profiles[name]) { toast("已經有這個名稱"); return; }
+  const sel = $("#profileSel");
+  sel.append(Object.assign(h("option"), { value: name, textContent: name + "（未儲存）" }));
+  sel.value = name;
+  $("#settingsForm").elements.profile.value = name;
+  $("#testMsg").textContent = "";
+  toast("先複製了目前的設定：改好 URL、API Key、模型後按「儲存」", 6000);
+  $("#settingsForm").elements.base_url.focus();
+};
+
+$("#profileDel").onclick = async () => {
+  const name = $("#profileSel").value;
+  if (!cfg.profiles[name]) { fillSettings(); return; }  // the unsaved new one: just drop it
+  if (!confirm(`刪除設定檔「${name}」？`)) return;
+  cfg = await api("/api/profile/delete", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+  });
+  renderProfiles();
+  fillSettings();
+};
 
 async function testConnection() {
   const f = $("#settingsForm"), msg = $("#testMsg");
@@ -1145,6 +1218,8 @@ async function saveConfig(close = true) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
   });
   applyFont(cfg.cjk_font);
+  renderProfiles();
+  fillProfileSel();  // a new profile is saved now
   refreshDaily();  // 每日推薦資料夾 may have changed
   if (close && doc) openDoc(doc.id);  // cache keys depend on model/lang -> reload translations
 }
@@ -1373,7 +1448,7 @@ addEventListener("scroll", () => {
 // ------------------------------------------------------------------ ⋯ overflow
 // when the bar is wider than the window, buttons move into the ⋯ menu instead of falling off the right
 // edge. Listed in the order they give way (least used first); moving the element keeps its handlers.
-const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#readBtn"];
+const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#readBtn"];
 const homes = new Map();  // element -> comment marking its place in the bar
 const barWatch = new MutationObserver(() => queueFit());
 function fitBar() {

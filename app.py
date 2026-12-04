@@ -60,7 +60,13 @@ DEFAULT_CONFIG = {
     "unread_dir": "",  # 未讀資料夾：裡面的論文顯示「☐ 讀完」，按了就依 .unread.json 歸類（unread.py）
     "category_dirs": ["anti-spoofing/papers"],  # 讀完時可改選的類別（相對未讀資料夾的上一層）的子資料夾
     "storage_limit_mb": 1024,  # data/ over this: remove least recently opened papers down to half (translations stay)
+    # saved translation services (lab Ollama, Gemini, ...): name -> the PROFILE_KEYS values. The active one's
+    # values are also kept at the top level, which is all the rest of the code reads
+    "profiles": {},
+    "profile": "",
 }
+PROFILE_KEYS = ("base_url", "lab_ssh", "lab_remote_port", "api_key", "model", "concurrency", "batch_size",
+                "temperature", "extra_body", "timeout")
 SERVER_MODE = bool(os.environ.get("PT_UDS"))  # one user's copy on a shared server (DEPLOY.md)
 if SERVER_MODE:
     # the server's own Ollama, shared by everyone; PT_LLM_URL when it listens elsewhere
@@ -135,6 +141,19 @@ def load_config() -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if CONFIG_PATH.exists():
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+    if not cfg.get("profiles"):  # settings from before profiles: they become the first one
+        name = "Ollama" if "11434" in cfg["base_url"] or "11435" in cfg["base_url"] else "預設"
+        cfg["profiles"], cfg["profile"] = {name: {k: cfg[k] for k in PROFILE_KEYS}}, name
+    if cfg.get("profile") not in cfg["profiles"]:
+        cfg["profile"] = next(iter(cfg["profiles"]))
+    return cfg
+
+
+def save_config(cfg: dict) -> dict:
+    """Write cfg; the active profile takes the current top-level service values."""
+    cfg["profiles"] = dict(cfg["profiles"])
+    cfg["profiles"][cfg["profile"]] = {k: cfg[k] for k in PROFILE_KEYS}
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg
 
 
@@ -154,9 +173,36 @@ def get_config():
 
 @app.post("/api/config")
 def set_config(cfg: dict):
-    merged = {**load_config(), **{k: v for k, v in cfg.items() if k in DEFAULT_CONFIG}}
-    CONFIG_PATH.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
-    return merged
+    """Save settings. A "profile" not saved yet: the form's service values are saved under that new name."""
+    cur = load_config()
+    new = {k: v for k, v in cfg.items() if k in DEFAULT_CONFIG and k != "profiles"}
+    name = str(new.get("profile") or cur["profile"]).strip()[:40] or cur["profile"]
+    return save_config({**cur, **new, "profile": name})
+
+
+class ProfileReq(BaseModel):
+    name: str
+
+
+@app.post("/api/profile/use")
+def use_profile(req: ProfileReq):
+    cfg = load_config()
+    if req.name not in cfg["profiles"]:
+        raise HTTPException(404, "沒有這個設定檔")
+    return save_config({**cfg, **cfg["profiles"][req.name], "profile": req.name})
+
+
+@app.post("/api/profile/delete")
+def delete_profile(req: ProfileReq):
+    cfg = load_config()
+    if req.name not in cfg["profiles"] or len(cfg["profiles"]) < 2:
+        raise HTTPException(400, "至少要留一個設定檔")
+    profiles = {k: v for k, v in cfg["profiles"].items() if k != req.name}
+    cfg = {**cfg, "profiles": profiles}
+    if cfg["profile"] == req.name:  # deleting the active one: the first remaining takes over
+        cfg["profile"] = next(iter(profiles))
+        cfg.update(profiles[cfg["profile"]])
+    return save_config(cfg)
 
 
 @app.get("/api/models")

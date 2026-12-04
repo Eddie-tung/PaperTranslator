@@ -43,6 +43,10 @@
       <a data-mode="dual">左右對照（原文｜中文原版面）</a>
     </div>
   </details>
+  <details id="profileMenu" class="menu" hidden>
+    <summary class="btn ghost" title="切換翻譯服務（⚙ 設定裡新增）">🤖<span class="lbl" id="profileLbl"></span></summary>
+    <div class="menu-list" id="profileList"></div>
+  </details>
   <details id="connMenu" class="menu">
     <summary class="btn ghost" title="SSH 斷線、或伺服器更新了新版本時用">⟳<span class="lbl"> 連線</span></summary>
     <div class="menu-list">
@@ -127,6 +131,11 @@
 <dialog id="settings">
   <form method="dialog" id="settingsForm">
     <h2>翻譯設定</h2>
+    <label>翻譯服務設定檔 <small>下面到「額外請求參數」之前的 URL、Key、模型、並行／合併段落數屬於這個設定檔；語言、術語表、字體等所有設定檔共用</small>
+      <span class="row"><select id="profileSel"></select>
+        <button type="button" id="profileNew" class="btn">＋ 新增</button>
+        <button type="button" id="profileDel" class="btn ghost">刪除</button></span>
+      <input type="hidden" name="profile"></label>
     <label>API Base URL <small><code>http://localhost:11435/v1</code> = 透過 SSH 用實驗室伺服器；<code>http://localhost:11434/v1</code> = 本機 Ollama</small>
       <input name="base_url" required placeholder="http://localhost:11435/v1"></label>
     <div class="grid2">
@@ -172,6 +181,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=29"></script>
+<script src="app.js?v=30"></script>
 </body>
 </html>

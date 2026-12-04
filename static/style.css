@@ -333,3 +333,6 @@ html.pdf-mode #main { visibility: hidden; }
 .read-menu { position: fixed; right: auto; z-index: 70; max-height: 70vh; overflow-y: auto; }
 .read-menu-title { font-size: 12px; color: var(--muted); padding: 4px 10px 6px; }
 .read-menu a.default { font-weight: 600; }
+#profileSel { flex: 1; min-width: 0; }
+#profileList a.on::before { content: "✓ "; }
+#profileList a:not(.on) { padding-left: 26px; }
