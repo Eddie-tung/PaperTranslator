@@ -66,6 +66,9 @@ New-ItemProperty -Path "$appKey\SupportedTypes" -Name ".pdf" -PropertyType Strin
 New-Item -Path $fileExts -Force | Out-Null
 New-ItemProperty -Path $fileExts -Name $progId -PropertyType None -Value ([byte[]]@()) -Force | Out-Null
 
+# Explorer keeps menu icons cached by path: after app.ico changed (tools/make_icon.py) it would keep the old one
+ie4uinit.exe -show 2>$null
+
 Write-Host "已加入："
 Write-Host "  右鍵 → 開啟檔案 → Paper 雙語閱讀"
 Write-Host "  右鍵 → 顯示其他選項 → 用 Paper 雙語閱讀開啟"

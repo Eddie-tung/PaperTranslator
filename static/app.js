@@ -1197,7 +1197,10 @@ $("#quitBtn").onclick = async () => {
   if (!confirm("關閉翻譯程式？\n（譯文都已存好；之後雙擊「開啟翻譯程式.vbs」或用右鍵開 PDF 就會再啟動）")) return;
   try { await api("/api/shutdown", { method: "POST" }); } catch {}
   $("#settings").close();
-  toast("翻譯程式已關閉，可以關掉這個分頁了", 60000);
+  // an app window left open after this looks alive, but clicking it (or its taskbar button) only brings
+  // it to the front: nothing starts the program again. Close it, so the next open goes through the launcher
+  if (inAppWindow()) { window.close(); await new Promise((r) => setTimeout(r, 300)); }
+  toast("翻譯程式已關閉。要再用時，從開始選單開「Paper 雙語閱讀」或右鍵開 PDF", 60000);
 };
 $("#settingsForm").addEventListener("submit", (e) => {
   if (e.submitter && e.submitter.value === "save") saveConfig(true);
