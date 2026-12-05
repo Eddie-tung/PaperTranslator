@@ -568,10 +568,20 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
 
     tf = ThinkFilter()
     timeout = httpx.Timeout(connect=10, read=float(cfg.get("timeout", 180)), write=30, pool=30)
-    async with _http().stream("POST", url, json=body, headers=headers, timeout=timeout) as r:
-        if r.status_code != 200:
-            msg = (await r.aread()).decode("utf-8", "replace")[:500]
-            raise RuntimeError(f"LLM HTTP {r.status_code}: {msg}")
+    waited = 0.0
+    while True:  # (until the response is 200: nothing has been yielded yet, so a retry is invisible)
+        r = await _http().send(_http().build_request("POST", url, json=body, headers=headers, timeout=timeout),
+                               stream=True)
+        if r.status_code == 200:
+            break
+        msg = (await r.aread()).decode("utf-8", "replace")
+        await r.aclose()
+        wait = _retry_wait(r, msg, waited)
+        if wait is None:
+            raise RuntimeError(f"LLM HTTP {r.status_code}: {_rate_limit_hint(msg) or msg[:500]}")
+        await asyncio.sleep(wait)
+        waited += wait
+    try:
         async for line in r.aiter_lines():
             if not line.startswith("data:"):
                 continue
@@ -587,8 +597,48 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
                 out = tf.feed(piece)
                 if out:
                     yield out
+    finally:
+        await r.aclose()
     if not tf.inside and tf.buf:  # a trailing "<" held back in case it started a tag
         yield tf.buf
+
+
+# ---------------------------------------------------------------- rate limits
+# Free tiers answer 429 when a per-minute budget is used up (Groq qwen3.8-27b: 1000 output tokens a minute,
+# about one batch of 10 paragraphs), 503 when the model is overloaded. The request is sent again after the
+# wait the service names: as a failure, every paragraph of the batch showed 翻譯失敗.
+MAX_RATE_WAIT = 180.0  # seconds of waiting for one request, all retries together
+RETRY_IN_RE = re.compile(r"(?:try again|retry) in\s+(?:(\d+)m)?\s*([\d.]+)\s*(ms|s)\b", re.I)
+OVER_LIMIT_RE = re.compile(r"Limit\s+(\d+),\s*Used\s+\d+,\s*Requested\s+(\d+)", re.I)
+
+
+def _rate_limit_hint(msg: str) -> str | None:
+    """A request bigger than the whole per-minute budget never passes, however long it waits."""
+    m = OVER_LIMIT_RE.search(msg)
+    if m and int(m.group(2)) > int(m.group(1)):
+        return (f"這個模型每分鐘最多 {m.group(1)} 個 token，這一次請求就要 {m.group(2)}："
+                f"把「每次請求合併段落數」調小，或換每分鐘額度較大的模型")
+    return None
+
+
+def _retry_wait(r: httpx.Response, msg: str, waited: float) -> float | None:
+    """Seconds to wait before sending again, or None to give up."""
+    if r.status_code not in (429, 500, 502, 503, 504) or _rate_limit_hint(msg):
+        return None
+    if r.status_code == 429 and re.search(r"limit:\s*0\b", msg):
+        return None  # no free quota for this model at all
+    wait = None
+    ra = r.headers.get("retry-after")
+    if ra and re.fullmatch(r"[\d.]+", ra.strip()):
+        wait = float(ra)
+    m = RETRY_IN_RE.search(msg)
+    if m:  # "Please try again in 43.26s" is finer than retry-after's whole seconds
+        sec = float(m.group(2)) / (1000 if m.group(3).lower() == "ms" else 1) + 60 * int(m.group(1) or 0)
+        wait = max(wait or 0.0, sec)
+    if wait is None:
+        wait = min(30.0, 2.0 * 2 ** (waited // 4))  # overloaded, no hint: 2, 4, 8 … s
+    wait = min(max(wait + 0.5, 1.0), 65.0)
+    return wait if waited + wait <= MAX_RATE_WAIT else None
 
 
 async def list_models(cfg: dict) -> list[str]:
