@@ -136,19 +136,21 @@
         <button type="button" id="profileNew" class="btn">＋ 新增</button>
         <button type="button" id="profileDel" class="btn ghost">刪除</button></span>
       <input type="hidden" name="profile"></label>
-    <label>API Base URL <small><code>http://localhost:11435/v1</code> = 透過 SSH 用實驗室伺服器；<code>http://localhost:11434/v1</code> = 本機 Ollama</small>
+    <label>服務商 <small id="providerHint"></small>
+      <select id="providerSel"></select></label>
+    <label id="baseUrlRow">API Base URL <small>選了服務商就會自動填好</small>
       <input name="base_url" required placeholder="http://localhost:11435/v1"></label>
-    <div class="grid2">
+    <div class="grid2" id="sshRow">
       <label>伺服器 SSH 帳號 <small>帳號@位址，需先設好金鑰登入</small>
         <input name="lab_ssh" placeholder="yourname@server.example.com" autocomplete="off"></label>
       <label>伺服器上 Ollama 的 port <small>共用實驗室的就填 11434</small>
         <input name="lab_remote_port" type="number" min="1" max="65535"></label>
     </div>
-    <label>API Key <small>本機模型通常留空</small>
+    <label id="keyRow">API Key <small id="keyHint">本機模型通常留空</small>
       <input name="api_key" type="password" autocomplete="off"></label>
     <label>模型
-      <span class="row"><input name="model" list="modelList" required><button type="button" id="testBtn" class="btn">測試連線</button></span>
-      <datalist id="modelList"></datalist>
+      <span class="row"><select id="modelSel" title="選了會先試翻一句，確認這個模型真的能用"></select><button type="button" id="testBtn" class="btn">測試連線</button><button type="button" id="checkAllBtn" class="btn" title="每個模型都試翻一句：哪些這個帳號（免費額度）真的能用">檢查全部</button></span>
+      <input name="model" required placeholder="模型名稱" autocomplete="off" hidden>
       <small id="testMsg"></small></label>
     <label>目標語言 <input name="target_lang" required></label>
     <label>論文領域 <small>選填，例如 speech anti-spoofing、computer vision</small><input name="field"></label>
@@ -181,6 +183,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=30"></script>
+<script src="app.js?v=34"></script>
 </body>
 </html>

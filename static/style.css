@@ -336,3 +336,4 @@ html.pdf-mode #main { visibility: hidden; }
 #profileSel { flex: 1; min-width: 0; }
 #profileList a.on::before { content: "✓ "; }
 #profileList a:not(.on) { padding-left: 26px; }
+#modelSel { flex: 1; min-width: 0; }

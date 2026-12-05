@@ -1118,7 +1118,189 @@ function fillSettings() {
   }
   fillProfileSel();
   $("#testMsg").textContent = "";
+  renderProviders();
+  const c = modelCache[cfg.base_url];
+  renderModelSel(c ? c.models : [], c ? c.status : {});
+  if (!c) loadModels();
 }
+
+// ------------------------------------------------------------------ service (provider) menu
+// static/providers.json: name, Base URL, what its free tier is like, where to get a key. Picking one fills the
+// URL; the model menu below then asks that service for its models, so new models show up on their own.
+let providers = [];
+const providersReady = fetch("providers.json").then((r) => r.json()).then((d) => { providers = d.providers; })
+  .catch(() => {});
+
+const trimUrl = (u) => (u || "").trim().replace(/\/+$/, "");
+const providerOf = (url) => providers.find((p) => p.base_url && trimUrl(p.base_url) === trimUrl(url))
+  || providers.find((p) => p.id === "custom");
+
+function showProvider(p) {
+  const f = $("#settingsForm");
+  $("#sshRow").hidden = !p?.ssh;
+  $("#baseUrlRow").hidden = !!p && p.id !== "custom";
+  const local = p && p.id.startsWith("ollama");
+  $("#keyRow").hidden = !!local;
+  const hint = $("#providerHint");
+  hint.replaceChildren(p ? p.free : "");
+  const kh = $("#keyHint");
+  if (p?.key_url) {
+    const a = Object.assign(document.createElement("a"), { href: p.key_url, target: "_blank", rel: "noopener",
+                                                          textContent: "到這裡申請 API Key" });
+    kh.replaceChildren(a, "（自己貼上；只存在這台電腦的 data/config.json）");
+  } else kh.textContent = "本機模型通常留空";
+  if (local) f.elements.api_key.value = f.elements.api_key.value;  // (kept: a profile may need it later)
+}
+
+async function renderProviders() {
+  await providersReady;
+  const sel = $("#providerSel"), url = $("#settingsForm").elements.base_url.value;
+  sel.replaceChildren(...providers.map((p) => Object.assign(h("option"), { value: p.id, textContent: p.name })));
+  const p = providerOf(url);
+  sel.value = p ? p.id : "";
+  showProvider(p);
+}
+
+$("#providerSel").onchange = async (e) => {
+  const p = providers.find((x) => x.id === e.target.value), f = $("#settingsForm");
+  if (p.id !== "custom") {
+    // one profile per service, each with its own key / model / batch size: a profile already on this
+    // service is switched to; otherwise a new one named after the service starts (the Gemini key must
+    // never go to Groq because the menu was changed inside the Gemini profile)
+    const same = Object.keys(cfg.profiles || {}).find((n) => trimUrl(cfg.profiles[n].base_url) === trimUrl(p.base_url));
+    if (same) {
+      if (same !== cfg.profile) { await useProfile(same); fillSettings(); }
+      else showProvider(p);
+      return;
+    }
+    let name = p.name.replace(/（.*）/, ""), k = 2;
+    while (cfg.profiles[name]) name = `${p.name} ${k++}`;
+    const sel = $("#profileSel");
+    sel.append(Object.assign(h("option"), { value: name, textContent: name + "（未儲存）" }));
+    sel.value = name;
+    f.elements.profile.value = name;
+    f.elements.api_key.value = "";
+  }
+  showProvider(p);
+  if (p.id === "custom") { f.elements.base_url.focus(); return; }
+  f.elements.base_url.value = p.base_url;
+  f.elements.model.value = "";
+  renderModelSel([], {});
+  const msg = $("#testMsg");
+  if (!p.id.startsWith("ollama") && !f.elements.api_key.value) {
+    msg.className = ""; msg.textContent = "貼上 API Key 後按「測試連線」，就會列出這家的模型";
+    return;
+  }
+  await testConnection();
+};
+
+// ------------------------------------------------------------------ model menu
+// The service's text models in a menu; picking one first translates a sentence with it: a cloud service
+// lists models an account can no longer use (Gemini answered 404 for gemini-2.5-flash-lite), and that only
+// showed as every paragraph failing. "自行輸入…" for a server that does not list its models.
+const modelCache = {};  // base_url -> {models: [...], status: {model: result of a try}}
+const CUSTOM = "__custom__";
+let modelCheckSeq = 0;
+const short = (m) => m.replace(/^models\//, "");
+const isFree = (m) => /:free$/.test(m);  // OpenRouter's free models
+
+// usable models first (fastest first), then the untried ones, then the ones this account can't use
+function renderModelSel(models, status = {}) {
+  const sel = $("#modelSel"), input = $("#settingsForm").elements.model;
+  const cur = input.value;
+  const opt = (m) => {
+    const st = status[m];
+    const tag = !st ? "" : st.ok ? `　✓ ${st.secs} 秒` : `　✗ ${st.error.split(/[：（(]/)[0]}`;
+    return Object.assign(h("option"), { value: m, textContent: short(m) + tag, title: st && !st.ok ? st.error : "" });
+  };
+  const group = (label, list) => {
+    if (!list.length) return [];
+    const g = Object.assign(document.createElement("optgroup"), { label });
+    g.append(...list.map(opt));
+    return [g];
+  };
+  const ok = models.filter((m) => status[m]?.ok).sort((a, b) => status[a].secs - status[b].secs);
+  const fix = models.filter((m) => status[m] && !status[m].ok && status[m].fix);  // thinking: works with a setting
+  const temp = models.filter((m) => status[m] && !status[m].ok && status[m].temp);  // 429 / 5xx / timeout
+  const bad = models.filter((m) => status[m] && !status[m].ok && !status[m].fix && !status[m].temp);
+  const untried = models.filter((m) => !status[m]);
+  const items = [];
+  if (cur && !models.includes(cur))
+    items.push(Object.assign(h("option"), { value: cur, textContent: short(cur) + (models.length ? "（不在清單中）" : "") }));
+  items.push(...group(`可以用（${ok.length}）`, ok),
+             ...group(`要在額外請求參數設定 reasoning_effort 才能用（${fix.length}）`, fix),
+             ...group(`暫時失敗，可再試（${temp.length}）`, temp),
+             ...group(`免費模型 :free，還沒試（${untried.filter(isFree).length}）`, untried.filter(isFree)),
+             ...group(`還沒試（${untried.filter((m) => !isFree(m)).length}）`, untried.filter((m) => !isFree(m))),
+             ...group(`這個帳號不能用（${bad.length}）`, bad));
+  items.push(Object.assign(h("option"), { value: CUSTOM, textContent: "自行輸入…" }));
+  sel.replaceChildren(...items);
+  sel.value = cur || CUSTOM;
+  input.hidden = sel.value !== CUSTOM;
+}
+
+function cachedModels() {
+  const c = modelCache[$("#settingsForm").elements.base_url.value];
+  return c || { models: [], status: {} };
+}
+
+async function loadModels() {
+  const url = cfg.base_url;
+  try {
+    const r = await api("/api/models");
+    modelCache[url] = { models: r.models, status: r.status || {} };
+    if ($("#settings").open && $("#settingsForm").elements.base_url.value === url) renderModelSel(r.models, r.status);
+    return r.models;
+  } catch { return null; }  // (測試連線 shows the reason)
+}
+
+async function checkModel(model) {
+  const msg = $("#testMsg"), seq = ++modelCheckSeq;
+  msg.className = ""; msg.textContent = `試翻一句中（${short(model)}）…`;
+  await saveConfig(false);  // the server tries the URL / key in the form
+  const r = await api("/api/models/check", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }),
+  }).catch((e) => ({ ok: false, error: e.message }));
+  const c = cachedModels();
+  c.status[model] = r;
+  if (seq !== modelCheckSeq) return;  // another model was picked meanwhile
+  renderModelSel(c.models, c.status);
+  msg.className = r.ok ? "ok" : "bad";
+  msg.textContent = r.ok ? `✓ 可以用，試翻 ${r.secs} 秒：${r.sample}` : `✗ 這個模型不能用：${r.error}`;
+}
+
+// 檢查全部: each model of the list translates one sentence — which ones this (free) account can really use
+async function checkAllModels() {
+  const msg = $("#testMsg"), btn = $("#checkAllBtn");
+  await saveConfig(false);
+  let c = cachedModels();
+  if (!c.models.length) { await loadModels(); c = cachedModels(); }
+  if (!c.models.length) { msg.className = "bad"; msg.textContent = "拿不到模型清單：先按「測試連線」"; return; }
+  const todo = c.models.some(isFree) ? c.models.filter(isFree) : c.models;
+  if (!confirm(`每個模型試翻一句，共 ${todo.length} 次請求（每個模型的免費額度各算一次）。開始？`)) return;
+  btn.disabled = true; ++modelCheckSeq;
+  msg.className = ""; msg.textContent = `檢查 ${todo.length} 個模型中，約 ${Math.ceil(todo.length / 4) * 4} 秒…`;
+  try {
+    const r = await api("/api/models/check_all", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ models: todo }),
+    });
+    Object.assign(c.status, r.status);
+    renderModelSel(c.models, c.status);
+    const n = Object.values(r.status).filter((x) => x.ok).length;
+    msg.className = "ok";
+    msg.textContent = `${n} / ${todo.length} 個模型可以用（選單最上面，最快的在前）`;
+  } catch (e) { msg.className = "bad"; msg.textContent = e.message; }
+  btn.disabled = false;
+}
+$("#checkAllBtn").onclick = checkAllModels;
+
+$("#modelSel").onchange = (e) => {
+  const input = $("#settingsForm").elements.model, v = e.target.value;
+  input.hidden = v !== CUSTOM;
+  if (v === CUSTOM) { input.value = ""; input.focus(); $("#testMsg").textContent = ""; return; }
+  input.value = v;
+  checkModel(v);
+};
 
 function fillProfileSel() {
   const sel = $("#profileSel");
@@ -1199,10 +1381,12 @@ async function testConnection() {
   // save the URL / key first so the server tests what is in the form
   await saveConfig(false);
   try {
-    const { models } = await api("/api/models");
-    $("#modelList").replaceChildren(...models.map((m) => Object.assign(h("option"), { value: m })));
+    const { models, status } = await api("/api/models");
+    modelCache[f.elements.base_url.value] = { models, status: status || {} };
+    renderModelSel(models, status || {});
     msg.className = "ok";
-    msg.textContent = `連線成功，${models.length} 個模型` + (models.includes(f.elements.model.value) ? "" : "（目前填的模型不在清單中）");
+    msg.textContent = `連線成功，${models.length} 個模型`;
+    if (f.elements.model.value) await checkModel(f.elements.model.value);  // listed is not usable
   } catch (e) { msg.className = "bad"; msg.textContent = e.message; }
 }
 

@@ -1,0 +1,25 @@
+{
+  "_comment": "Translation services in the ⚙ 服務商 menu. Any OpenAI-compatible endpoint works; the model menu always asks the service itself (/models), so new models show up on their own. free: what the free tier is like (December 2026; limits change: ⚙ 檢查全部 tries each model). Add a service here to put it in the menu.",
+  "providers": [
+    {"id": "ollama-lab", "name": "實驗室 Ollama（SSH）", "base_url": "http://localhost:11435/v1", "ssh": true,
+     "free": "免費：實驗室伺服器的 GPU。填伺服器 SSH 帳號，程式會自己開通道", "key_url": ""},
+    {"id": "ollama-local", "name": "本機 Ollama", "base_url": "http://localhost:11434/v1",
+     "free": "免費：這台電腦上的 Ollama（ollama.com 下載）", "key_url": ""},
+    {"id": "gemini", "name": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "free": "有免費額度，但各模型不同（有些新帳號不能用、有些沒有免費額度）：選好後按「檢查全部」", "key_url": "https://aistudio.google.com/apikey"},
+    {"id": "groq", "name": "Groq", "base_url": "https://api.groq.com/openai/v1",
+     "free": "有免費額度：開源模型（Llama、Qwen 等），速度快；有每分鐘、每日請求數上限", "key_url": "https://console.groq.com/keys"},
+    {"id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
+     "free": "名稱結尾是 :free 的模型免費（有每日請求數上限）；一把 key 用很多家的模型", "key_url": "https://openrouter.ai/keys"},
+    {"id": "cerebras", "name": "Cerebras", "base_url": "https://api.cerebras.ai/v1",
+     "free": "有免費額度：速度很快，免費方案的 context 較短", "key_url": "https://cloud.cerebras.ai"},
+    {"id": "mistral", "name": "Mistral", "base_url": "https://api.mistral.ai/v1",
+     "free": "免費 Experiment 方案（申請時要驗證手機）", "key_url": "https://console.mistral.ai/api-keys"},
+    {"id": "xai", "name": "xAI Grok", "base_url": "https://api.x.ai/v1",
+     "free": "付費 API；新帳號有時有贈送額度，以 console.x.ai 顯示的為準", "key_url": "https://console.x.ai"},
+    {"id": "openai", "name": "OpenAI", "base_url": "https://api.openai.com/v1",
+     "free": "付費 API", "key_url": "https://platform.openai.com/api-keys"},
+    {"id": "custom", "name": "其他（自己填 Base URL）", "base_url": "",
+     "free": "任何 OpenAI 相容的服務（LM Studio、vLLM、llama.cpp …）", "key_url": ""}
+  ]
+}

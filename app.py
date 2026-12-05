@@ -214,9 +214,123 @@ async def models():
     except Exception as e:
         raise HTTPException(502, str(e))
     try:
-        return {"models": await tr.list_models(cfg)}
+        models = await tr.list_models(cfg)
     except Exception as e:
         raise HTTPException(502, f"無法連到 LLM 伺服器：{e}")
+    # the model menu: text models only (a cloud list also has speech, image, video, embedding ones)
+    models = [m for m in models if not NOT_TEXT_MODEL_RE.search(m)]
+    known = _model_status().get(_service_key(cfg), {})
+    return {"models": models, "status": {m: known[m] for m in models if m in known}}
+
+
+NOT_TEXT_MODEL_RE = re.compile(r"tts|image|audio|live|embed|veo|imagen|lyria|banana|aqa|robotics|computer-use"
+                               r"|whisper|dall-e|moderation|transcribe|realtime|search|rerank", re.I)
+
+# What each model did when tried (/api/models/check, /check_all), per service + account: a free tier
+# differs per model (Gemini: some are gone for new accounts, some have no free quota at all), and the
+# model list says nothing about either. data/model_status.json: {service key: {model: result}}
+MODEL_STATUS = DATA / "model_status.json"
+
+
+def _service_key(cfg: dict) -> str:
+    key = hashlib.sha1((cfg.get("api_key") or "").encode("utf-8")).hexdigest()[:10]  # never the key itself
+    return f'{cfg["base_url"].rstrip("/")}|{key}'
+
+
+def _model_status() -> dict:
+    try:
+        return json.loads(MODEL_STATUS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_model_status(cfg: dict, results: dict):
+    allst = _model_status()
+    allst.setdefault(_service_key(cfg), {}).update(results)
+    MODEL_STATUS.write_text(json.dumps(allst, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _why_not(err: str) -> tuple[str, bool]:
+    """A provider's error as what it means for this account, and whether it may pass later."""
+    if re.search(r"HTTP 429", err):
+        if re.search(r"limit:\s*0\b|free.?tier.*(not|0)|quota.*exceeded.*free", err, re.I):
+            return "這個帳號沒有這個模型的免費額度", False
+        return "額度暫時用完（429），稍後再試", True
+    if re.search(r"HTTP 404", err):
+        return "這個帳號不能用（404：模型不存在或已不開放給新帳號）", False
+    if re.search(r"HTTP 40[13]", err):
+        return "沒有權限（API key 不對，或這個模型需要付費方案）", False
+    if re.search(r"HTTP 5\d\d", err):
+        return "服務暫時過載（5xx），稍後再試", True
+    if re.search(r"Timeout|timed out", err, re.I):
+        return "40 秒沒有回應，稍後再試", True
+    if re.search(r"HTTP 400", err):
+        return "這個模型不接受一般的翻譯請求（400）", False
+    return err[:200], True
+
+
+async def _try_model(cfg: dict, model: str, *, retry_thinking: bool = True) -> dict:
+    """Translate one short sentence with this model."""
+    run = {**cfg, "model": model, "timeout": 40}
+    t0 = time.monotonic()
+    out = ""
+    try:
+        async for piece in tr.stream_translation(run, "The model is trained on speech data.", "paragraph", ""):
+            out += piece
+    except Exception as e:
+        err = re.sub(r"\s+", " ", str(e) or type(e).__name__)
+        why, temp = _why_not(err)
+        return {"ok": False, "temp": temp, "error": why, "detail": err[:300], "at": int(time.time())}
+    secs = round(time.monotonic() - t0, 1)
+    # a thinking model spends the translation's token budget on thinking: nothing, or a cut-off sentence
+    # (gemini-3.5-flash: "該模型使用語音") — every paragraph would come back cut off like this
+    if not re.search(r"[。.!！？?]\s*$", out.strip()):
+        cut = "沒有輸出譯文" if not out.strip() else f"譯文被截斷（「{out.strip()[:20]}」）"
+        extra = cfg.get("extra_body") or ""
+        if retry_thinking and "reasoning_effort" not in str(extra):
+            base = json.loads(extra) if isinstance(extra, str) and extra.strip() else (extra or {})
+            # "none" turns thinking off where it can be (Gemini); some only go down to "low" (Groq gpt-oss)
+            for effort in ("none", "low"):
+                again = await _try_model({**cfg, "extra_body": {**base, "reasoning_effort": effort}}, model,
+                                         retry_thinking=False)
+                if again["ok"]:
+                    return {"ok": False, "temp": False, "at": int(time.time()), "fix": {"reasoning_effort": effort},
+                            "error": f"{cut}：會先思考的模型。額外請求參數填 {{\"reasoning_effort\": \"{effort}\"}} 就能用"
+                                     f"（試過：{again['secs']} 秒）"}
+        return {"ok": False, "temp": False, "at": int(time.time()),
+                "error": f"{cut}：會先思考的模型，關不掉思考，不適合翻譯"}
+    return {"ok": True, "secs": secs, "sample": tr.postprocess(run, out, "", "paragraph")[:60], "at": int(time.time())}
+
+
+class ModelCheck(BaseModel):
+    model: str
+
+
+@app.post("/api/models/check")
+async def check_model(req: ModelCheck):
+    """One model: being listed proves nothing (Gemini lists models this account may no longer use)."""
+    cfg = load_config()
+    r = await _try_model(cfg, req.model)
+    _save_model_status(cfg, {req.model: r})
+    return r
+
+
+class ModelsCheck(BaseModel):
+    models: list[str]
+
+
+@app.post("/api/models/check_all")
+async def check_models(req: ModelsCheck):
+    """Every model of the menu, a few at a time (a free tier also caps requests per minute)."""
+    cfg = load_config()
+    gate = asyncio.Semaphore(4)
+
+    async def one(m):
+        async with gate:
+            return m, await _try_model(cfg, m)
+    results = dict(await asyncio.gather(*(one(m) for m in dict.fromkeys(req.models[:60]))))
+    _save_model_status(cfg, results)
+    return {"status": results}
 
 
 # ---------------------------------------------------------------- documents
