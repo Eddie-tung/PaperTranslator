@@ -19,7 +19,34 @@
 | Windows | 雙擊 `run.bat`（第一次會建立 `.venv` 並安裝套件），瀏覽器會開 http://127.0.0.1:8765 |
 | macOS / Linux | `./run.sh` |
 
-需要 Python 3.10 以上。之後在網頁右上角 ⚙ 設定 LLM：
+需要 Python 3.10 以上。之後在網頁右上角 ⚙ 設定 LLM。
+
+### 推薦：Google Gemini 免費 API（不用 GPU、不用伺服器帳號）
+
+1. 用 Google 帳號登入 https://aistudio.google.com/apikey → 「Create API key」，複製 key
+2. 翻譯程式右上角 ⚙ 設定：
+
+   | 欄位 | 填什麼 |
+   |---|---|
+   | 翻譯服務設定檔 | 按「＋ 新增」，取名 `Gemini` |
+   | 服務商 | `Google Gemini`（Base URL 會自動填成 `https://generativelanguage.googleapis.com/v1beta/openai`） |
+   | API Key | 剛剛複製的 key |
+   | 模型 | 先按「**檢查全部**」，從標示能用的模型裡選，推薦 `models/gemini-3.5-flash-lite` |
+   | 備援模型 | 另一個能用的 Flash Lite，例如 `models/gemini-3.1-flash-lite` |
+   | 每次請求合併段落數 | `20`（免費額度算的是**請求次數**，不是字數） |
+   | 同時翻譯段落數 | `2`–`4` |
+
+3. 按「儲存」，開一篇論文試試看
+
+說明：
+
+- 免費額度是**每個模型各自**計算的，例如 Flash Lite 一天約幾百次請求。合併段落數設 20 的話，一篇論文大約只要十幾次請求。
+  一個模型當天的額度用完，程式會自動改用「備援模型」，額度恢復後再換回來（Gemini 在美西時間午夜重設，也就是台灣下午 3–4 點）。
+- 列出來的模型不一定都能用：有些新帳號不能用，有些根本沒有免費額度。所以選模型前一定要先按「檢查全部」。
+- 免費方案的內容可能被 Google 拿去改進模型。未公開的論文或稿件請改用本機或實驗室的 Ollama。
+- 可以同時存好幾個設定檔（例如 `Gemini`、`實驗室 Ollama`），用上方工具列的 🤖 切換。
+
+### 其他選項
 
 - **本機 Ollama**：Base URL `http://localhost:11434/v1`，模型例如 `gemma3:12b`
 - **伺服器上的 Ollama（透過 SSH）**：Base URL `http://localhost:11435/v1`，填入「實驗室 SSH 帳號」（`你的帳號@伺服器`），
