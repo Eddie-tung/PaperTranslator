@@ -30,6 +30,7 @@ import folders  # the side bar's folder view
 import storage  # size limit of data/ (least recently opened papers go first)
 import open_pdf  # LLM backend helpers (SSH tunnel to the lab server)
 import rules
+import summary  # 📋 摘要 (the paper-summary skill's template, one request a paper)
 import translator as tr
 import unread  # ☐ 讀完：未讀資料夾的論文歸類
 from pdf_parser import file_id, parse_pdf
@@ -51,6 +52,8 @@ DEFAULT_CONFIG = {
     "glossary": "",
     "temperature": 0.2,
     "auto_translate": True,  # translate the whole paper after opening (on-screen paragraphs first)
+    "auto_summary": True,  # 📋 摘要 made on a paper's first opening (one LLM request), before the translation
+    "summary_images": "auto",  # figures / tables go along as images: auto = for cloud services, not localhost
     "cjk_font": "noto-sans",  # reader font: noto-sans | noto-serif | wenkai | jhenghei
     "concurrency": 3,  # lab GPU; set 1 for a laptop IPEX-LLM Ollama (parallel requests corrupt its output)
     "batch_size": 1,  # paragraphs per LLM request; 10–20 for free cloud tiers that cap requests per day
@@ -999,6 +1002,52 @@ async def translate_batch(req: BatchReq):
         for i in sorted(set(single)):
             async for ev in translate_one(req.doc_id, meta, meta["blocks"][i], cfg, force=True):
                 yield {"id": i, **ev}
+
+    return _sse_stream(gen())
+
+
+# ---------------------------------------------------------------- 📋 摘要
+# One request with the whole paper (summary.py). Shown above the paper: enough to decide whether it is worth
+# reading at all. A <pdf>.summary.md that Claude wrote with the paper-summary skill is shown instead.
+
+
+@app.get("/api/docs/{doc_id}/summary")
+def get_summary(doc_id: str):
+    get_doc(doc_id)
+    return summary.load(_doc_dir(doc_id), folders.paths_by_id().get(doc_id), load_config()) or {"text": None}
+
+
+class SumReq(BaseModel):
+    force: bool = False  # ↻ 重新摘要: replaces a summary this app made (never one from the skill)
+
+
+@app.post("/api/docs/{doc_id}/summary")
+async def make_summary(doc_id: str, req: SumReq):
+    """Events: {"t": piece}... then {"done": True, **summary} or {"error"}."""
+    meta = get_doc(doc_id)
+    d, pdf = _doc_dir(doc_id), folders.paths_by_id().get(doc_id)
+
+    async def gen():
+        cfg = load_config()
+        have = summary.load(d, pdf, cfg)
+        if have and (not req.force or have["source"] == "skill"):
+            yield {"done": True, **have}
+            return
+        msgs, cut = summary.build_messages(cfg, meta, d)
+        out = ""
+        try:
+            async with llm_slot():  # (asked for before the translation: it is first in line)
+                async for piece in tr.stream_chat(cfg, msgs, 4000):
+                    out += piece
+                    yield {"t": piece}
+        except Exception as e:
+            yield {"error": f"{type(e).__name__}: {e}"}
+            return
+        text = summary.clean(cfg, out)
+        if len(text) < 80 or "##" not in text:
+            yield {"error": "模型沒有照格式回答，請按 ↻ 再試一次"}
+            return
+        yield {"done": True, **summary.save(d, pdf, cfg, text, cfg["model"], cut)}
 
     return _sse_stream(gen())
 

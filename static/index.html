@@ -9,7 +9,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=25">
+<link rel="stylesheet" href="style.css?v=26">
 </head>
 <body class="mode-bi">
 <header id="bar">
@@ -167,6 +167,7 @@
         <option value="jhenghei">微軟正黑體</option>
       </select></label>
     <label class="check"><input type="checkbox" name="auto_translate"> 開啟論文後自動翻譯全文 <small>畫面上的段落優先，其餘依序在背景翻譯</small></label>
+    <label class="check"><input type="checkbox" name="auto_summary"> 開啟論文時自動產生 📋 摘要 <small>每篇只用 1 個請求；摘要好了才開始背景翻譯全文，看完覺得不用讀可以按「暫停」省額度</small></label>
     <div class="grid2">
       <label>同時翻譯段落數 <input name="concurrency" type="number" min="1" max="16"></label>
       <label>Temperature <input name="temperature" type="number" step="0.1" min="0" max="2"></label>

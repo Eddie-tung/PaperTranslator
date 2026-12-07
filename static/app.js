@@ -513,6 +513,7 @@ async function openUrl(url) {
 function closeDoc() {
   for (const c of running.values()) c.abort();
   running.clear(); pending.clear(); near.clear(); els.clear();
+  if (summaryCtrl) { summaryCtrl.abort(); summaryCtrl = null; }
   observer && observer.disconnect();
   doc = null; translateAll = false;
   if (preview) {  // an export preview belongs to the paper it was opened on
@@ -682,8 +683,13 @@ async function openDoc(id) {
   render();
   showPdfView();
   refreshLibrary();
-  // translate the whole paper in the background; nextId() still serves on-screen paragraphs first
-  translateAll = cfg.auto_translate !== false;
+  // translate the whole paper in the background; nextId() still serves on-screen paragraphs first.
+  // A paper without a 📋 摘要 gets one first (asked for before any translation, so it is first in the
+  // server's queue); the rest of the paper waits for it: read it, and 暫停 if the paper isn't worth it
+  translateAll = false;
+  loadSummary(d).then(() => {
+    if (doc === d) { translateAll = cfg.auto_translate !== false; pump(); }
+  });
   pump();
   const y = store.get("scroll:" + id, 0);
   requestAnimationFrame(() => window.scrollTo(0, y));
@@ -800,6 +806,7 @@ function render() {
   const art = $("#paper");
   art.replaceChildren();
   observer = new IntersectionObserver(onIntersect, { rootMargin: "900px 0px" });
+  art.append(summaryCard());
   let lastPage = 0;
   for (const b of doc.blocks) {
     if (b.page !== lastPage) {
@@ -842,6 +849,138 @@ function render() {
   $("#welcome").hidden = true;
   art.hidden = false;
   updateProgress();
+}
+
+// ------------------------------------------------------------------ 📋 摘要
+// One request with the whole paper (summary.py, the paper-summary skill's template): problem, method,
+// results, limits — enough to decide whether the paper is worth reading. A <pdf>.summary.md that Claude
+// wrote with the skill is shown instead of making one.
+let summaryCtrl = null;
+
+function summaryCard() {
+  const card = h("details");
+  card.id = "summaryCard";
+  card.open = store.get("summaryOpen", true);
+  card.addEventListener("toggle", () => store.set("summaryOpen", card.open));
+  const head = h("summary");
+  head.append(h("span", null, "📋 論文摘要"), h("span", "sum-meta"), h("span", "sum-act"));
+  card.append(head, h("div", "sum-body"));
+  return card;
+}
+
+function showSummary(s, { loading = false, error = "" } = {}) {
+  const card = $("#summaryCard");
+  if (!card) return;
+  const body = card.querySelector(".sum-body"), meta = card.querySelector(".sum-meta");
+  const act = card.querySelector(".sum-act");
+  act.replaceChildren();
+  body.classList.toggle("loading", loading);
+  if (error) {
+    body.replaceChildren(h("p", "err", "摘要失敗：" + error));
+  } else if (s && s.text) {
+    body.innerHTML = mdToHtml(s.text);
+  } else if (!loading) {
+    body.replaceChildren(h("p", "muted", "還沒有摘要。"));
+  } else body.replaceChildren();
+  if (loading) meta.textContent = "產生中…";
+  else if (s && s.text) {
+    const when = s.at ? new Date(s.at * 1000).toLocaleDateString() : "";
+    meta.textContent = `${s.model || ""}${when ? " · " + when : ""}${s.cut ? " · 論文太長，後段未讀" : ""}`;
+  } else meta.textContent = "";
+  if (loading) return;
+  const btn = (label, title, fn) => {
+    const b = h("button", "btn ghost", label);
+    b.title = title; b.type = "button";
+    b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); fn(); };
+    act.append(b);
+  };
+  if (!s || !s.text || error) btn("產生摘要", "用目前的翻譯模型摘要整篇（1 個請求）", () => makeSummary(doc, false));
+  else if (s.source !== "skill") btn("↻", "重新摘要（用目前的模型）", () => makeSummary(doc, true));
+}
+
+async function loadSummary(d) {
+  let s = null;
+  try { s = await api(`/api/docs/${d.id}/summary`); } catch { return; }
+  if (doc !== d) return;
+  if (s && s.text) { showSummary(s); return; }
+  showSummary(null);
+  if (cfg.auto_summary !== false) await makeSummary(d, false);
+}
+
+async function makeSummary(d, force) {
+  if (!d) return;
+  if (summaryCtrl) summaryCtrl.abort();
+  const ctrl = summaryCtrl = new AbortController();
+  const card = $("#summaryCard");
+  if (card) card.open = true;
+  let text = "";
+  showSummary(null, { loading: true });
+  try {
+    const r = await fetch(`/api/docs/${d.id}/summary`, {
+      method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    for await (const ev of sseEvents(r)) {
+      if (doc !== d) return;
+      if (ev.t) { text += ev.t; showSummary({ text }, { loading: true }); }
+      else if (ev.error) { showSummary(null, { error: ev.error }); return; }
+      else if (ev.done) { showSummary(ev); return; }
+    }
+    throw new Error("伺服器沒有回傳摘要");
+  } catch (e) {
+    if (e.name !== "AbortError" && doc === d) showSummary(null, { error: e.message });
+  } finally {
+    if (summaryCtrl === ctrl) summaryCtrl = null;
+  }
+}
+
+// The few Markdown pieces a summary uses: # / ## headings, - and 1. lists, | tables, **bold**, `code`,
+// [links](https://…). Text is escaped first; only http(s) links become <a>.
+function mdInline(t) {
+  t = t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return t
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s（(：])(https?:\/\/[^\s<)）]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+
+function mdToHtml(md) {
+  const out = [];
+  let list = null, table = null;
+  const close = () => {
+    if (list) { out.push(`</${list}>`); list = null; }
+    if (table) { out.push("</table>"); table = null; }
+  };
+  for (const raw of md.replace(/^<!--.*?-->\s*/s, "").split("\n")) {
+    const line = raw.trimEnd();
+    let m;
+    if (/^\s*\|/.test(line)) {
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) continue;  // the |---|---| row
+      if (!table) { close(); out.push("<table>"); table = "head"; }
+      const cells = line.trim().replace(/^\||\|$/g, "").split("|").map((c) => mdInline(c.trim()));
+      const tag = table === "head" ? "th" : "td";
+      out.push("<tr>" + cells.map((c) => `<${tag}>${c}</${tag}>`).join("") + "</tr>");
+      table = "body";
+      continue;
+    }
+    if (table) close();
+    if ((m = line.match(/^(#{1,3})\s+(.*)/))) {
+      close();
+      const n = Math.min(2, m[1].length);
+      out.push(`<h${n}>${mdInline(m[2])}</h${n}>`);
+    } else if ((m = line.match(/^\s*[-*]\s+(.*)/))) {
+      if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; }
+      out.push(`<li>${mdInline(m[1])}</li>`);
+    } else if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) {
+      if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; }
+      out.push(`<li>${mdInline(m[1])}</li>`);
+    } else if (!line.trim()) close();
+    else { close(); out.push(`<p>${mdInline(line)}</p>`); }
+  }
+  close();
+  return out.join("");
 }
 
 // ------------------------------------------------------------------ 原文截圖

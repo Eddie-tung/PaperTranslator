@@ -359,3 +359,26 @@ html.pdf-mode #main { visibility: hidden; }
 #profileList a.on::before { content: "✓ "; }
 #profileList a:not(.on) { padding-left: 26px; }
 #modelSel { flex: 1; min-width: 0; }
+
+/* ---------- 📋 摘要 (summary card above the paper) ---------- */
+#summaryCard { margin: 0 0 2em; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+  font-size: 15.5px; line-height: 1.75; }
+#summaryCard > summary { cursor: pointer; padding: 10px 14px; font-weight: 600; display: flex; gap: 8px;
+  align-items: center; list-style: none; }
+#summaryCard > summary::-webkit-details-marker { display: none; }
+#summaryCard > summary::before { content: "▸"; color: var(--muted); }
+#summaryCard[open] > summary::before { content: "▾"; }
+#summaryCard .sum-meta { color: var(--muted); font-weight: 400; font-size: 12.5px; }
+#summaryCard .sum-body { padding: 0 18px 14px; border-top: 1px solid var(--line); }
+#summaryCard .sum-body.loading::after { content: "▍"; animation: blink 1s steps(2) infinite; color: var(--muted); }
+#summaryCard .sum-body h1 { font-size: 18px; margin: .8em 0 .4em; }
+#summaryCard .sum-body h2 { font-size: 15.5px; margin: 1.1em 0 .3em; color: var(--tr); }
+#summaryCard .sum-body ul, #summaryCard .sum-body ol { margin: .2em 0; padding-left: 1.4em; }
+#summaryCard .sum-body p { margin: .4em 0; }
+#summaryCard .sum-body table { border-collapse: collapse; margin: .5em 0; font-size: 14px; }
+#summaryCard .sum-body td, #summaryCard .sum-body th { border: 1px solid var(--line); padding: 3px 8px; }
+#summaryCard .sum-body code { background: var(--code); padding: 0 4px; border-radius: 4px; }
+#summaryCard .sum-body .err { color: var(--err); }
+#summaryCard .sum-act { margin-left: auto; display: flex; gap: 6px; }
+#summaryCard .sum-act button { font-size: 12.5px; padding: 2px 8px; }
+@keyframes blink { 50% { opacity: 0; } }
