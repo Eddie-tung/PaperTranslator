@@ -873,7 +873,10 @@ async def translate_one(doc_id: str, meta: dict, b: dict, cfg: dict, force: bool
                 missing = [m for m in missing if m not in mapping]
                 full = tr.unmask(full, mapping)
                 lost = tr.missing_names(src, full)  # src: formulas already ⟦n⟧ tokens
-                if not missing and not lost:
+                # English handed back, Cyrillic, a cut-off answer: the batch path refused these, and this
+                # path used to cache them (b5280c339916: "可以被 формулирует 爲", a caption left in English)
+                broken = tr.looks_broken(cfg, src, tr.postprocess(cfg, full, b["text"], b["kind"]))
+                if not missing and not lost and not broken:
                     break
     except Exception as e:
         yield {"error": f"{type(e).__name__}: {e}"}
@@ -884,6 +887,10 @@ async def translate_one(doc_id: str, meta: dict, b: dict, cfg: dict, force: bool
     full, missing = tr.fix_tokens(src, full)
     if missing:
         yield {"error": "翻譯遺漏行內公式，無法確認公式位置"}
+        return
+    broken = tr.looks_broken(cfg, src, full)
+    if broken and not (full == b["text"] and tr.only_names(b["text"])):  # ("3. AASIST" kept as is above)
+        yield {"error": f"翻譯結果異常：{broken}"}
         return
     if full:
         cache.put(key, full, lkey)
@@ -903,7 +910,13 @@ async def translate(req: TrReq):
     meta = get_doc(req.doc_id)
     if not 0 <= req.block_id < len(meta["blocks"]):
         raise HTTPException(404, "no such block")
-    return _sse_stream(translate_one(req.doc_id, meta, meta["blocks"][req.block_id], load_config(), req.force))
+    return _sse_stream(translate_one(req.doc_id, meta, meta["blocks"][req.block_id], paper_cfg(meta), req.force))
+
+
+def paper_cfg(meta: dict) -> dict:
+    """The settings plus this paper's own terms (translator.paper_terms), which the prompt lists."""
+    cfg = load_config()
+    return {**cfg, "paper_terms": tr.paper_terms(meta["blocks"], meta.get("title", ""), cfg.get("glossary", ""))}
 
 
 class BatchReq(BaseModel):
@@ -919,7 +932,7 @@ async def translate_batch(req: BatchReq):
     or broken, go through translate_one afterwards — one request each, as before."""
     meta = get_doc(req.doc_id)
     ids = [i for i in dict.fromkeys(req.block_ids) if 0 <= i < len(meta["blocks"])]
-    cfg = load_config()
+    cfg = paper_cfg(meta)
     force = set(req.force)
     ocr = bool(meta.get("scanned"))
 

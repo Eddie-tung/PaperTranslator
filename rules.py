@@ -16,16 +16,26 @@ REF_START_RE = re.compile(r"^\s*([\dIVX]+\.?\s*)?(references|bibliography|參考
 APPENDIX_RE = re.compile(r"^\s*(appendix|appendices|supplementary|[A-H](\.\d+)*\.?\s+[A-Z][A-Za-z])")
 
 
+def ref_start(t: str) -> tuple[bool, bool]:
+    """(starts the reference list, the line holds nothing else). The glued form ("References Smith, J.
+    ...") needs a capital: a body line that merely begins with the word ("references. sj is the
+    predicted score ...", a wrapped sentence) is not a heading."""
+    m = REF_START_RE.match(t)
+    if not m:
+        return False, False
+    standalone = not t[m.end():].strip()
+    return standalone or m.group(2)[0].isupper(), standalone
+
+
 def mark_references(blocks: list[dict]) -> None:
     """Set block["in_refs"] for the reference list. Sticky: from the References heading
     until an appendix heading, regardless of how the parser classified each block."""
     in_refs = False
     for i, b in enumerate(blocks):
         t = b.get("text", "")
-        m = REF_START_RE.match(t)
+        m, standalone = ref_start(t)
         # a bare "REFERENCES" line can sit early when a long appendix follows it;
         # the glued form ("References Smith, J. ...") only counts in the back of the paper
-        standalone = m and not t[m.end():].strip()
         if not in_refs and m and (i > len(blocks) // (10 if standalone else 3)):
             in_refs = True
         elif in_refs and b["kind"] == "heading" and APPENDIX_RE.match(t):

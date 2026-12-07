@@ -26,5 +26,9 @@
  {"doc": "e9cd9e599ded", "page": 25, "context": "if x ∈ rowspace(A) (function name between two tokens: R3)", "expected": "x ∈rowspace(A)"},
  {"doc": "63ff34b78090", "page": 11, "context": "sequence length 2^8 = | 256 (operand on the next line: R4)", "expected": "28 = 256"},
  {"doc": "21c3f868f1b7", "page": 2, "context": "parameters (γ and β): the sentence's bracket goes back to the text (R2)", "expected": "parameters (", "expect": "text"},
- {"doc": "8b1500e2bf8d", "page": 5, "context": "“{AudioMarkNet}: Audio watermarking” in the reference list: no token", "expected": "{AudioMarkNet}", "expect": "text"}
+ {"doc": "8b1500e2bf8d", "page": 5, "context": "“{AudioMarkNet}: Audio watermarking” in the reference list: no token", "expected": "{AudioMarkNet}", "expect": "text"},
+ {"doc": "b5280c339916", "page": 2, "context": "threshold τ. Λ^p_N and Λ^p_P index: not one token over the sentence end", "expected": "ΛpN"},
+ {"doc": "b5280c339916", "page": 2, "context": "𝟙(·) denotes the indicator function (doublestroke font is math)", "expected": "1(·)"},
+ {"doc": "b5280c339916", "page": 3, "context": "the j-th range⁴. D_N and D_P: the note mark and the period stay outside", "expected": "DN"},
+ {"doc": "b5280c339916", "page": 3, "context": "where D_N = ∑_{i∈Λ^r_N} 𝕋(r_i, r_i): the ∑'s limits joined the line's two pieces", "expected": "DN = Pi∈ΛrN T(ri, ri)"}
 ]

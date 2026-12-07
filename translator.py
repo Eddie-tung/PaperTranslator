@@ -15,7 +15,7 @@ from typing import AsyncIterator
 
 import httpx
 
-PROMPT_VERSION = "v7"  # v7: technical terms stay in English (no 中文（English）pairs)
+PROMPT_VERSION = "v8"  # v8: the paper's own terms listed; demo no longer contradicts an EER glossary entry
 
 try:  # simplified -> traditional + Taiwan phrasing (数据->資料, 视频->影片); fixes leaks from Qwen models
     from opencc import OpenCC
@@ -30,7 +30,8 @@ _S2TWP_FIXES = {"分割槽": "分區"}  # 分区 (region) is not a disk partitio
 # Characters that only exist in Simplified Chinese. s2twp is run ONLY when they show up: on text that is
 # already Traditional it does harm (導入 "introduce" -> 匯入 "import data", 干噪比 -> 幹噪比).
 _SIMPLIFIED_ONLY = set("们这说时为国动发对经语译来进过还样么个让别实现与开关问题应该数据处理认识区"
-                       "从门间东车长马鸟鱼见观视听读写话词请谢学习练标准确级积极构建设计统")
+                       "从门间东车长马鸟鱼见观视听读写话词请谢学习练标准确级积极构建设计统"
+                       "强难结给线类点热场错误虽显响声边远选")  # 强: "最强大" in b5280c339916
 
 
 try:
@@ -80,6 +81,7 @@ def postprocess(cfg: dict, text: str, src: str = "", kind: str = "") -> str:
         # "語音鑑別系統 (Voice Authentication Systems, VASs)" -> "語音鑑別系統 (VASs)": the model insists on
         # rendering "Full Name (ABBR)" as Chinese + both; keep only the abbreviation the paper uses later
         text = FULL_ABBR_RE.sub(lambda m: f"{m.group(1)} ({m.group(3)})", text)
+    text = collapse_glossary_expansions(cfg.get("glossary", ""), text, src)
     # a space between Chinese and embedded English terms / numbers ("無需enrollment" -> "無需 enrollment",
     # "訓練了100個" -> "訓練了 100 個"); percentages and units stay attached to their number
     text = re.sub(r"([一-鿿])([A-Za-z0-9])", r"\1 \2", text)
@@ -95,8 +97,67 @@ def postprocess(cfg: dict, text: str, src: str = "", kind: str = "") -> str:
     text = re.sub(r"^((\d+\.)*\d+)\.?\s+\1\.?\s+", r"\1. ", text)
     # "5.2." vs a model that wrote "5.2 ..." — compare without the trailing dot
     if m and not text.startswith(m.group(1).rstrip(".")):
-        text = f"{m.group(1)} {text}"
+        # a model that wrote another number ("4.4. Results" -> "4.5. 結果"): the paper's number replaces it,
+        # instead of going in front of it ("4.4. 4.5. 結果與討論")
+        own = SECTION_NO_RE.match(text)
+        text = f"{m.group(1)} {text[own.end():] if own else text}"
     return text
+
+
+GLOSS_ABBR_RE = re.compile(r"^\s*(.+?)\s*[（(]\s*([A-Za-z][A-Za-z0-9\-]{0,11})\s*[)）]\s*=\s*(.+?)\s*$")
+
+
+def collapse_glossary_expansions(glossary: str, text: str, src: str) -> str:
+    """A glossary entry "equal error rate (EER) = 等錯誤率 (EER)" made the model expand every bare "EER" of
+    the source into "等錯誤率 (EER)" or "equal error rate (EER)" (b5280c339916: in nearly every paragraph).
+    Where the source has the abbreviation but does not spell it out there, the translation keeps it bare."""
+    for line in glossary.splitlines():
+        m = GLOSS_ABBR_RE.match(line)
+        if not m:
+            continue
+        full, abbr, target = m.groups()
+        a = re.escape(abbr)
+        # (with its plural: "countermeasures (CMs)", "CMs")
+        if re.search(rf"[（(]\s*{a}s?\s*[)）]", src) or not re.search(rf"(?<![A-Za-z]){a}s?(?![A-Za-z])", src):
+            continue  # the source introduces it here (or does not use it): leave the translation alone
+        target_full = re.sub(rf"\s*[（(]\s*{a}\s*[)）]\s*$", "", target)
+        for form in dict.fromkeys(f for f in (full, target_full) if f and f != abbr):
+            text = re.sub(rf"{re.escape(form)}s?\s*[（(]\s*({a}s?)\s*[)）]", r"\1", text, flags=re.I)
+    return text
+
+
+# ---------------------------------------------------------------- the paper's own terms
+# "point-based" came out as 點為基礎的 / 基點式 / 基於點的 / 點數評估法 / 點基底 … within one paper
+# (b5280c339916, a paper about exactly that term). Compounds of these endings name the paper's concepts;
+# listed in the system prompt, they stay in English and the same everywhere.
+TERM_SUFFIXES = ("based", "level", "wise", "aware", "free", "guided", "specific", "agnostic", "invariant",
+                 "dependent", "independent", "driven", "conditioned", "oriented", "centric")
+TERM_RE = re.compile(rf"\b[A-Za-z][a-z]{{2,}}(?:-[a-z]+)?-(?:{'|'.join(TERM_SUFFIXES)})\b", re.I)
+# plain adjectives, not concepts: "high-level features", "low-level cues", "chance-level accuracy"
+TERM_STOP_FIRST = {"high", "low", "top", "bottom", "same", "different", "higher", "lower", "chance", "sea",
+                   "entry", "expert", "human", "state", "case", "error", "fault", "hands", "cost"}
+
+
+def paper_terms(blocks: list[dict], title: str = "", glossary: str = "", limit: int = 12) -> list[str]:
+    """Terms to keep identical through one paper: "<word>-based / -level / -aware / …" compounds the paper
+    uses 2+ times (point-based, segment-level, speaker-specific), most used first; not those the
+    glossary already decides. (Phrases of the title were tried too: "detecting replay attacks",
+    "detection system" came out as "terms" to keep in English — worse than no list.)"""
+    body = " ".join(b.get("text", "") for b in blocks
+                    if b.get("kind") in ("paragraph", "heading", "caption", "footnote", "title")
+                    and not b.get("in_refs"))
+    gl = [ln.split("=")[0].strip().lower() for ln in glossary.splitlines() if "=" in ln]
+    forms: dict[str, Counter] = {}
+    for m in TERM_RE.finditer(body):
+        forms.setdefault(m.group(0).lower(), Counter())[m.group(0)] += 1
+    found = []
+    for t, c in forms.items():
+        n = sum(c.values())
+        if n >= 2 and t.split("-")[0] not in TERM_STOP_FIRST and not any(t in g for g in gl if g):
+            # the paper's own spelling ("SSL-based"), not a heading's "Point-Based"
+            found.append((n, max(c, key=lambda f: (c[f], f[:1].islower() or f.split("-")[0].isupper()))))
+    found.sort(key=lambda nt: -nt[0])
+    return [t for _, t in found[:limit]]
 
 
 CHAPTER_RE = re.compile(r"^((?:[\dIVXA-H]+(?:\.\d+)*\.?\s*)?)第[一二三四五六七八九十百\d]+[章節部篇][\s:：、．.]*")
@@ -168,18 +229,35 @@ def missing_names(src: str, out: str) -> list[str]:
     return [n for n in names_in(src) if not kept(n)]
 
 
+URL_RE = re.compile(r"(?:https?://|www\.)\S+|\S+@\S+\.\w+")  # (no \b: in "⁵https://…" the note mark is \w)
+
+
 def looks_broken(cfg: dict, src: str, out: str) -> str | None:
     """Detect degenerate model output (e.g. 'вернуверну…' / 'ارز ارز …') so it is not cached."""
     if not out:
         return "空白輸出"
     if len(out) > 40 and len(set(out)) / len(out) < 0.08:
         return "輸出重複（模型錯亂）"
+    # a batch answer that skipped most of a passage: "儘管常見的評估方法" for 400 characters of English
+    # (b5280c339916). A Chinese translation runs ~0.3–0.6 of the English length, never near 0.15
+    plain = TOKEN_RE.sub("", src)
+    if len(plain) > 80 and len(TOKEN_RE.sub("", out)) < 0.15 * len(plain):
+        return "輸出過短（翻譯被截斷）"
     lang = cfg.get("target_lang", "")
-    if any(k in lang for k in ("中文", "Chinese", "繁", "简")) and len(src) > 30:
+    if any(k in lang for k in ("中文", "Chinese", "繁", "简")):  # (any length: "2. Point-Based Measurement")
         cjk = sum("一" <= c <= "鿿" for c in out)
         foreign = sum("Ѐ" <= c <= "ۿ" for c in out)  # Cyrillic / Arabic garbage
-        if cjk < len(out) * 0.15 or foreign > 5:
+        # left in English: no Chinese at all though the source has ordinary words, or hardly any in a long
+        # passage. Not a ratio for short text: a term-heavy heading is rightly mostly English ("2.3. 從
+        # point-based 到 range-based 測量": 13% CJK) and a footnote that is a URL has nothing to translate
+        # (words, not names: "Measurement" counts, "AASIST" does not — a title left as "Range-Based Equal
+        # Error Rate for Spoof Localization" is untranslated, "3. AASIST" has nothing to translate)
+        words = re.findall(r"\b[A-Za-z][a-z]{2,}\b", URL_RE.sub("", TOKEN_RE.sub("", src)))
+        if (cjk == 0 and len(words) >= 2) or (cjk < len(out) * 0.05 and len(src) > 150) or foreign > 5:
             return "輸出不是中文（模型錯亂）"
+    over = overused_terms(cfg, src, out)
+    if over:
+        return "用詞被誤套：" + "、".join(over)
     return None
 
 SYSTEM_PROMPT = """You are a professional translator of academic papers{field_hint}.
@@ -316,7 +394,20 @@ OCR_HINT = ("The text was OCR'd from a scan of an old paper. Silently correct ob
             "In speech processing, pitch = 音高 and pitch period = 音高週期.")
 
 
-def build_messages(cfg: dict, text: str, kind: str, title: str, ocr: bool = False) -> list[dict]:
+def term_count(term: str, text: str) -> int:
+    """How often a paper term occurs, with or without its hyphens ("point-based", "pointbased", "Point-Based")."""
+    parts = [re.escape(p) for p in term.split("-")]
+    return len(re.findall(r"(?<![A-Za-z])" + r"[-\s]?".join(parts) + r"(?![A-Za-z])", text, re.I))
+
+
+def overused_terms(cfg: dict, src: str, out: str) -> list[str]:
+    """Paper terms the translation has more often than the source: put in for another word ("range")."""
+    return [t for t in cfg.get("paper_terms") or [] if term_count(t, out) > term_count(t, src)]
+
+
+def build_messages(cfg: dict, text: str, kind: str, title: str, ocr: bool = False,
+                   terms_in: str | None = None) -> list[dict]:
+    """terms_in: the text that decides which paper terms are listed (a batch: all its passages)."""
     if "translategemma" in cfg.get("model", "").lower():
         # dedicated MT model: trained on exactly one user-message template, no system role
         tgt, code = _lang_name_code(cfg["target_lang"])
@@ -326,8 +417,19 @@ def build_messages(cfg: dict, text: str, kind: str, title: str, ocr: bool = Fals
     sys = SYSTEM_PROMPT.format(
         lang=cfg["target_lang"],
         field_hint=f" in the field of {cfg['field']}" if cfg.get("field") else "",
-        glossary=f"Glossary (always use these translations):\n{glossary}" if glossary else "",
+        glossary=(f"Glossary (always use these translations):\n{glossary}\n"
+                  "An entry written as 'full name (ABBR)' is for the full name: where the text has only the "
+                  "abbreviation, write only the abbreviation, never its expansion.") if glossary else "",
     )
+    # only the terms this text has: listed for a passage without them, the model put "range-based" for
+    # every "range" and "segment-level" for "segments" (b5280c339916)
+    terms = [t for t in cfg.get("paper_terms") or [] if term_count(t, terms_in if terms_in is not None else text)]
+    if terms:
+        sys += ("\nTerms of this paper — wherever one of these exact terms appears in the text (also written "
+                "without its hyphen, e.g. 'pointbased'), keep it in English exactly as written here, never "
+                "translated or paraphrased: " + ", ".join(terms) + ". Only these whole terms: a word that "
+                "is merely part of one ('range', 'ranges', 'point', 'segment', 'level') is translated as usual "
+                "and never replaced by the term.")
     # context goes into the system prompt so small models don't translate it as part of the text;
     # headings get no title context — with it, "Abstract" made the model write an abstract
     if title and kind not in ("heading", "title"):
@@ -345,10 +447,11 @@ def build_messages(cfg: dict, text: str, kind: str, title: str, ocr: bool = Fals
 
 
 DEMOS = [
+    # (not EER here: a glossary "equal error rate (EER) = 等錯誤率 (EER)" lost against this demonstration)
     ("We train a Conformer encoder with contrastive learning and data augmentation, and the model is "
-     "evaluated by equal error rate (EER) on the VoxCeleb dataset under noisy conditions.",
+     "evaluated by word error rate (WER) on the LibriSpeech dataset under noisy conditions.",
      "我們使用 contrastive learning 與 data augmentation 訓練一個 Conformer encoder，"
-     "並在雜訊環境下以 VoxCeleb 資料集上的 equal error rate (EER) 評估此模型。"),
+     "並在雜訊環境下以 LibriSpeech 資料集上的 word error rate (WER) 評估此模型。"),
     # a term opening the sentence, "Full Name (ABBR)", and formula tokens kept in place
     ("Beam search decoding (BSD) improves accuracy, while knowledge distillation reduces the cost of "
      "large language models (LLMs) when ⟦91⟧ is larger than ⟦92⟧.",
@@ -493,7 +596,7 @@ BATCH_REMINDER = (
 
 
 def build_batch_messages(cfg: dict, texts: list[str], title: str, ocr: bool = False) -> list[dict]:
-    msgs = build_messages(cfg, "", "paragraph", title, ocr)[:1]  # the system prompt alone
+    msgs = build_messages(cfg, "", "paragraph", title, ocr, terms_in="\n".join(texts))[:1]  # the system prompt
     msgs[0]["content"] += "\n" + BATCH_HINT
     msgs += [{"role": "user", "content": _batch_text([s for s, _ in DEMOS])},
              {"role": "assistant", "content": _batch_text([t for _, t in DEMOS])}]
@@ -563,7 +666,7 @@ def heading_batchable(cfg: dict, text: str) -> bool:
 
 
 def build_heading_batch_messages(cfg: dict, texts: list[str], ocr: bool = False) -> list[dict]:
-    msgs = build_messages(cfg, "", "paragraph", "", ocr)[:1]  # the system prompt alone, no title
+    msgs = build_messages(cfg, "", "paragraph", "", ocr, terms_in="\n".join(texts))[:1]  # no title
     msgs[0]["content"] += "\n" + HEADING_BATCH_HINT
     msgs += [{"role": "user", "content": _batch_text(HEADING_DEMOS[0])},
              {"role": "assistant", "content": _batch_text(HEADING_DEMOS[1])}]

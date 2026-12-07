@@ -29,8 +29,10 @@ FRONT_END_RE = re.compile(r"^\s*(abstract|index terms|keywords|\d?\.?\s*introduc
 NUM_HEADING_RE = re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|([A-H]\.))\s+\S")
 # stricter: a short section number followed by a Capitalised word
 SPLIT_HEADING_RE = re.compile(r"^\s*((\d{1,2}(\.\d{1,2}){0,3}\.?)|([IVX]{1,5}\.)|([A-H]\.))\s+[A-Z]")
-# "Kp--M-Italic": KpMath (the -M- fonts of the kpfonts family); TXMI / MTMI: txfonts / MathTime
-MATH_FONT_RE =re.compile(r"(CMMI|CMSY|CMEX|MSBM|MSAM|Math|Symbol|STIX|rsfs|eufm|LMMath|--M-|TXMI|TXSY|MTMI|MTSY)", re.I)
+# "Kp--M-Italic": KpMath (the -M- fonts of the kpfonts family); TXMI / MTMI: txfonts / MathTime;
+# dsrom / bbm: the double-struck 𝟙 and 𝕋 of the doublestroke and bbm packages
+MATH_FONT_RE =re.compile(r"(CMMI|CMSY|CMEX|MSBM|MSAM|Math|Symbol|STIX|rsfs|eufm|LMMath|--M-|TXMI|TXSY|MTMI|MTSY"
+                         r"|dsrom|dsss|bbm)", re.I)
 SENT_END = tuple(".!?:;")
 MATH_WORDS = {"log", "exp", "min", "max", "sin", "cos", "tan", "det", "lim", "arg", "sup", "inf", "diag",
               "softmax", "mod", "var", "cov", "dim", "rank", "sign", "tanh", "relu", "argmax", "argmin",
@@ -160,7 +162,13 @@ def _algorithm_regions(page: pymupdf.Page) -> list[pymupdf.Rect]:
             below = sorted((r for r in over if r.y0 > cap.y1 + 8 and abs(r.x0 - top.x0) < 12 and abs(r.x1 - top.x1) < 12),
                            key=lambda r: r.y0)
             if below:
-                regions.append(pymupdf.Rect(top.x0, top.y0, top.x1, below[0].y1))
+                box = pymupdf.Rect(top.x0, top.y0, top.x1, below[0].y1)
+                # algorithm2e prints the line numbers left of the rules: "13" in front of "Qm ← …"
+                nums = [r for r, t in lines if re.fullmatch(r"\d{1,3}", t) and box.y0 < r.y0 and r.y1 < box.y1
+                        and box.x0 - 20 <= r.x0 and r.x1 <= box.x0 + 2]
+                for r in nums:
+                    box |= r
+                regions.append(box)
                 continue
         # no rules: the caption line plus following code-like lines of the same column
         col = [(r, t) for r, t in lines if r.x0 >= cap.x0 - 15 and r.x0 < cap.x1 and r.y0 >= cap.y0 - 1]
@@ -527,13 +535,23 @@ def _finish_runs(runs, spans, base):
 
 
 def _split_at_sentence_end(line: _Line, run: list) -> list[list]:
-    """A period after a closed formula belongs to the prose that follows."""
+    """A period after a closed formula belongs to the prose that follows. So does a text-font period
+    followed by a blank after a plain symbol: "threshold τ. Λᵖ_N and …", "the j-th range⁴. D_N and …"
+    (one token over two sentences, which the translation could only keep at one end). Not an ellipsis
+    ("1, . . . , n") and not a decimal point (no blank after it)."""
     start, end = (line.at(sp) for sp in run)
     pieces = []
     for i in range(start + 1, end):
         sp = line.spans[i]
-        if (sp["text"].strip() in {".", "?", "!"} and not MATH_FONT_RE.search(sp["font"])
-                and line.text(start, i - 1).rstrip().endswith(tuple(CLOSES))):
+        if sp["text"].strip() not in {".", "?", "!"} or MATH_FONT_RE.search(sp["font"]):
+            continue
+        before = line.text(start, i - 1).rstrip()
+        after = line.text(i + 1, end) if sp["text"].strip() == sp["text"] else " " + line.text(i + 1, end)
+        closed = before.endswith(tuple(CLOSES))
+        plain_end = (bool(re.search(r"[\wͰ-Ͽ⁰-₟′]$", before))
+                     and re.match(r"\s+[^\s.,…]", after) is not None
+                     and not re.search(r"\.\s*$", before) and not re.match(r"\s*[.,…]", after))
+        if closed or plain_end:
             pieces.append([line.spans[start], line.spans[i - 1]])
             start = i + 1
     if start <= end:
@@ -1599,6 +1617,28 @@ def _join_gap(a: dict, b: dict) -> float:
     return 0.5
 
 
+def _operator_limits(a: dict, b: dict, lines: list[dict]) -> dict | None:
+    """The piece between a and b when it is the limits of a big operator that ends a: "… D_N = ∑" | "i∈Λʳ" |
+    "N 𝕋(rᵢ, rᵢ)" in b5280c339916. The limits are set below the ∑ and wider than it, so a and b stand
+    more than an em apart and were never joined: the line broke into two blocks around a fake equation."""
+    tail = [sp for sp in a["spans"] if any(ch["c"].strip() for ch in sp.get("chars", []))]
+    if not tail or not re.search(r"CMEX", tail[-1].get("font", ""), re.I):
+        return None
+    ra, rb = pymupdf.Rect(a["bbox"]), pymupdf.Rect(b["bbox"])
+    size = min(a["_size"], b["_size"])
+    if rb.x0 - ra.x1 > 4 * size or abs(a["_base"] - b["_base"]) > 0.12 * size:
+        return None
+    for s in lines:
+        if s is a or s is b or s["_size"] > 0.85 * size:
+            continue
+        rs = pymupdf.Rect(s["bbox"])
+        if (ra.x1 - 0.5 * size <= rs.x0 and rs.x1 <= rb.x0 + 0.5 * size
+                and rs.x0 <= ra.x1 + 0.5 * size and rs.x1 >= rb.x0 - 0.5 * size
+                and ra.y0 <= (rs.y0 + rs.y1) / 2 <= ra.y1 + 0.3 * size):
+            return s
+    return None
+
+
 def _fragments_join(a: dict, b: dict) -> bool:
     """Are text lines a and b (a starting left of b) pieces of one printed line? Text extraction cuts a line
     around tall math into blocks of their own, out of reading order: "suppose |(v⊤" … "⋆v⋆)2 −(v⊤" …
@@ -1733,6 +1773,19 @@ def _merge_line_fragments(blocks: list[dict]) -> None:
     for i, a in enumerate(lines):
         for b in lines[i + 1:]:
             if b["bbox"][0] - a["bbox"][2] > 0.7 * max(a["_size"], b["_size"]):  # (_fragments_join: the exact gap)
+                limits = _operator_limits(a, b, lines) if group[id(a)] is not group[id(b)] else None
+                if limits is None:
+                    continue
+                # "∑" | its limits | the summand: one printed line. (A tall ∑ makes the row more than 1.6 em
+                # high, so the check below would refuse it: the full-size pieces' baselines decide instead)
+                merged = group[id(a)] + group[id(b)]
+                merged += [x for x in group[id(limits)] if not any(x is m for m in merged)]
+                size = max(m["_size"] for m in merged)
+                bases = [m["_base"] for m in merged if m["_size"] >= 0.85 * size]
+                if max(bases) - min(bases) > 0.12 * size:
+                    continue
+                for ln in merged:
+                    group[id(ln)] = merged
                 continue
             if group[id(a)] is not group[id(b)] and _fragments_join(a, b):
                 merged = group[id(a)] + group[id(b)]
@@ -2755,10 +2808,9 @@ def _reference_zone(doc: pymupdf.Document) -> tuple | None:
         for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
             for ln in b.get("lines", []):
                 t = "".join(s["text"] for s in ln["spans"]).strip()
-                m = rules.REF_START_RE.match(t)
+                m, standalone = rules.ref_start(t)
                 if not m:
                     continue
-                standalone = not t[m.end():].strip()
                 if (standalone and (pno > 0 or n == 1)) or (not standalone and pno >= n * 0.3):
                     start = (pno, ln["bbox"][1], ln["bbox"][0])
                     break
