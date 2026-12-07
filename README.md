@@ -101,6 +101,9 @@ PDF 是瀏覽器帶著你的登入 cookie 下載的，所以 IEEE / ACM 等需�
   | **文字 + 圖表截圖（採用）** | 5 次中 4 次全對、1 次把兩欄數字弄混 | ~12–15k |
   | 整份 PDF（Gemini 原生 API） | 5 次中 1 次沒抄數字、1 次讀錯小數 | ~4k |
 
+- 公式：模型照 prompt 寫成 LaTeX（`$…$`、`$$…$$`），閱讀器用 [Temml](https://temml.org)（`static/vendor/temml/`，MIT）轉成
+  瀏覽器原生的 MathML，不用網路；寫錯的 LaTeX 顯示成原始碼
+- Gemini 的串流偶爾回答到一半就停了（沒有 `finish_reason`，也沒有錯誤），這時會自動重問，最多 3 次
 - 雲端模型最多送約 14 萬字（約 35k token），本機模型 2.4 萬字；超過時卡片會註明「論文太長，後段未讀」
 - 額度：翻一篇論文的請求數中位數約 9 個（batch 40），加上摘要約多 1 成
 
@@ -144,6 +147,7 @@ PDF 是瀏覽器帶著你的登入 cookie 下載的，所以 IEEE / ACM 等需�
 | `rules.py` | 哪些區塊要翻譯 |
 | `export_pdf.py` | 四種 PDF 匯出 |
 | `static/` | 閱讀介面 |
+| `static/vendor/temml/` | LaTeX → MathML（摘要裡的公式；版本見 `VERSION`） |
 | `deploy/`、`client/` | 共用伺服器版（[DEPLOY.md](DEPLOY.md)） |
 | `tools/math_report.py` | 行內公式判讀品質報表（見 `數學式子改進計畫.md`） |
 

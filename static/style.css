@@ -381,6 +381,8 @@ html.pdf-mode #main { visibility: hidden; }
 #summaryCard .sum-body p { margin: .4em 0; }
 #summaryCard .sum-body table { border-collapse: collapse; margin: .5em 0; font-size: 14px; }
 #summaryCard .sum-body td, #summaryCard .sum-body th { border: 1px solid var(--line); padding: 3px 8px; }
+#summaryCard math { font-family: "Cambria Math", "STIX Two Math", "Noto Sans Math", math; font-size: 1.08em; }
+#summaryCard math[display="block"] { margin: .5em 0; overflow-x: auto; overflow-y: hidden; }
 #summaryCard .sum-body code { background: var(--code); padding: 0 4px; border-radius: 4px; }
 #summaryCard .sum-body .err { color: var(--err); }
 #summaryCard .sum-act { margin-left: auto; display: flex; gap: 6px; }

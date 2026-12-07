@@ -14,7 +14,7 @@ from pathlib import Path
 
 import translator as tr
 
-PROMPT_VERSION = "s2"  # s2: figures / tables as images
+PROMPT_VERSION = "s3"  # s2: figures / tables as images; s3: math as LaTeX in $...$
 APP_MARK = "<!-- paper_translator summary"  # first line of a sidecar file this app wrote (and may replace)
 
 SYSTEM_PROMPT = """你是幫研究生篩選論文的助理。讀完使用者給的整篇論文（已從 PDF 抽出文字；公式可能缺漏，表格可能只剩說明文字），
@@ -60,6 +60,7 @@ SYSTEM_PROMPT = """你是幫研究生篩選論文的助理。讀完使用者給�
 - 嚴格區分論文說的和你的推論；推論要標成「（推測）」。
 - 數字一律從原文抄，原文沒有的數字不要寫。
 - 「大致作法」寫給沒讀過原文的人看：先講直覺，再講元件。
+- 公式和數學符號一律用 LaTeX：行內寫在 $...$ 裡（例如 $\\mathcal{{L}}_{{\\text{{CE}}}}$），獨立一行的公式寫成 $$...$$；不要用 Unicode 字元拼公式。
 - 篇幅控制在一頁左右。demo 或 short paper 要在出處註明。"""
 
 FIELD_SECTION = """

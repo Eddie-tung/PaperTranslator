@@ -926,7 +926,8 @@ async function makeSummary(d, force) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     for await (const ev of sseEvents(r)) {
       if (doc !== d) return;
-      if (ev.t) { text += ev.t; showSummary({ text }, { loading: true }); }
+      if (ev.reset) { text = ""; showSummary(null, { loading: true }); }
+      else if (ev.t) { text += ev.t; showSummary({ text }, { loading: true }); }
       else if (ev.error) { showSummary(null, { error: ev.error }); return; }
       else if (ev.done) { showSummary(ev); return; }
     }
@@ -959,7 +960,28 @@ function closeSummaryView() {
 }
 
 // The few Markdown pieces a summary uses: # / ## headings, - and 1. lists, | tables, **bold**, `code`,
-// [links](https://…). Text is escaped first; only http(s) links become <a>.
+// [links](https://…), and LaTeX math ($…$, $$…$$, \(…\), \[…\]) drawn as MathML by Temml
+// (static/vendor/temml). Math is taken out first (a "|" in it must not split a table row, a "*" not make
+// bold) and put back last; the rest is escaped, and only http(s) links become <a>.
+const MATH_TOKEN = /\u0001(\d+)\u0001/g;
+const DISPLAY_MATH = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g;
+// $x$ but not "$5 and $10": no space just inside the dollars, no digit / letter right after the closing one
+const INLINE_MATH = /\\\((.+?)\\\)|(?<![\\$\w])\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/g;
+
+function texToMathML(tex, display) {
+  if (!window.temml) return `<code>${mdInline(tex)}</code>`;
+  try {
+    return temml.renderToString(tex.trim(), { displayMode: display, throwOnError: true, annotate: true });
+  } catch { return `<code>${mdInline(tex)}</code>`; }
+}
+
+function takeMath(md, maths) {
+  const keep = (tex, display) => { maths.push(texToMathML(tex, display)); return `\u0001${maths.length - 1}\u0001`; };
+  return md
+    .replace(DISPLAY_MATH, (_, a, b) => "\n" + keep(a ?? b, true) + "\n")
+    .replace(INLINE_MATH, (_, a, b) => keep(a ?? b, false));
+}
+
 function mdInline(t) {
   t = t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   return t
@@ -970,13 +992,15 @@ function mdInline(t) {
 }
 
 function mdToHtml(md) {
+  const maths = [];
+  md = takeMath(md.replace(/^<!--.*?-->\s*/s, ""), maths);
   const out = [];
   let list = null, table = null;
   const close = () => {
     if (list) { out.push(`</${list}>`); list = null; }
     if (table) { out.push("</table>"); table = null; }
   };
-  for (const raw of md.replace(/^<!--.*?-->\s*/s, "").split("\n")) {
+  for (const raw of md.split("\n")) {
     const line = raw.trimEnd();
     let m;
     if (/^\s*\|/.test(line)) {
@@ -989,6 +1013,12 @@ function mdToHtml(md) {
       continue;
     }
     if (table) close();
+    // a $$…$$ line after a list item belongs to that item (else "2." would restart the list at 1.)
+    if (list && /^\s*\u0001\d+\u0001\s*$/.test(line) && out[out.length - 1].endsWith("</li>")) {
+      out[out.length - 1] = out[out.length - 1].slice(0, -5) + line.trim() + "</li>";
+      continue;
+    }
+    if (list && !line.trim()) continue;  // a blank line inside a list (around a formula) doesn't end it
     if ((m = line.match(/^(#{1,3})\s+(.*)/))) {
       close();
       const n = Math.min(2, m[1].length);
@@ -1003,7 +1033,7 @@ function mdToHtml(md) {
     else { close(); out.push(`<p>${mdInline(line)}</p>`); }
   }
   close();
-  return out.join("");
+  return out.join("").replace(MATH_TOKEN, (_, i) => maths[+i]);
 }
 
 // ------------------------------------------------------------------ 原文截圖

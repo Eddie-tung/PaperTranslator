@@ -1034,14 +1034,25 @@ async def make_summary(doc_id: str, req: SumReq):
             yield {"done": True, **have}
             return
         msgs, cut = summary.build_messages(cfg, meta, d)
+        # Gemini's stream sometimes just ends mid-answer (no finish_reason, no error): asked again, twice
         out = ""
-        try:
-            async with llm_slot():  # (asked for before the translation: it is first in line)
-                async for piece in tr.stream_chat(cfg, msgs, 4000):
-                    out += piece
-                    yield {"t": piece}
-        except Exception as e:
-            yield {"error": f"{type(e).__name__}: {e}"}
+        for attempt in range(3):
+            if attempt:
+                print(f"[summary] {doc_id}: 回答中途斷掉（{len(out)} 字），重試第 {attempt} 次", flush=True)
+                yield {"reset": True}
+            out, status = "", {}
+            try:
+                async with llm_slot():  # (asked for before the translation: it is first in line)
+                    async for piece in tr.stream_chat(cfg, msgs, 4000, status):
+                        out += piece
+                        yield {"t": piece}
+            except Exception as e:
+                yield {"error": f"{type(e).__name__}: {e}"}
+                return
+            if status.get("finish"):  # stop, or length (4000 tokens: what came is kept)
+                break
+        else:
+            yield {"error": "模型的回答一直中途斷掉，請稍後按 ↻ 再試一次"}
             return
         text = summary.clean(cfg, out)
         if len(text) < 80 or "##" not in text:

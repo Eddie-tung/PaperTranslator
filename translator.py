@@ -685,7 +685,10 @@ async def stream_batch(cfg: dict, texts: list[str], title: str, *, ocr: bool,
         yield item
 
 
-async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> AsyncIterator[str]:
+async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int,
+                      status: dict | None = None) -> AsyncIterator[str]:
+    """status (optional) gets "finish": the finish_reason of the answer, None when the stream just ended —
+    Gemini's sometimes stops mid-answer without one (and without an error)."""
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
     body = {
@@ -735,9 +738,12 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
             if data == "[DONE]":
                 break
             try:
-                delta = json.loads(data)["choices"][0].get("delta", {})
+                choice = json.loads(data)["choices"][0]
+                delta = choice.get("delta", {})
             except (json.JSONDecodeError, KeyError, IndexError):
                 continue
+            if status is not None and choice.get("finish_reason"):
+                status["finish"] = choice["finish_reason"]
             piece = delta.get("content") or ""  # ignore reasoning_content / reasoning fields
             if piece:
                 out = tf.feed(piece)
