@@ -1016,17 +1016,24 @@ function pump() {
   updateProgress();
 }
 
-const BATCH_CHARS = 6000;  // keeps one answer well inside a free model's output limit
+// characters per batch, 600 a paragraph of the batch size: 10 -> 6000, which keeps one request inside Groq's
+// 8K tokens a minute; 40 -> 24000 for Gemini (bench of 40 paragraphs: 20 and 40 per batch as good as 10)
+const BATCH_CHARS_PER_ITEM = 600;
 
-// `first` and the pending paragraphs right after it in document order, up to `size` / BATCH_CHARS
+// `first` and the pending paragraphs right after it in document order, up to `size` / the character cap.
+// A heading takes every pending heading of the paper with it: the server translates them in one request
+// of their own (translator.HEADING_BATCH_HINT), so paragraph batches leave headings out.
+const isHeading = (id) => doc.blocks[id].kind === "heading";
 function batchFrom(first, size) {
+  if (isHeading(first))
+    return [first, ...[...els.keys()].filter((id) => id !== first && isHeading(id) && pending.has(id) && !running.has(id))];
   const ids = [first];
   let chars = doc.blocks[first].text.length, seen = false;
   for (const id of els.keys()) {
     if (id === first) { seen = true; continue; }
-    if (!seen || !pending.has(id) || running.has(id)) continue;
+    if (!seen || !pending.has(id) || running.has(id) || isHeading(id)) continue;
     chars += doc.blocks[id].text.length;
-    if (ids.length >= size || chars > BATCH_CHARS) break;
+    if (ids.length >= size || chars > size * BATCH_CHARS_PER_ITEM) break;
     ids.push(id);
   }
   return ids;
@@ -1207,6 +1214,7 @@ function fillSettings() {
   fillProfileSel();
   $("#testMsg").textContent = "";
   renderProviders();
+  showAllModels = false;
   const c = modelCache[cfg.base_url];
   renderModelSel(c ? c.models : [], c ? c.status : {});
   if (!c) loadModels();
@@ -1273,6 +1281,8 @@ $("#providerSel").onchange = async (e) => {
   if (p.id === "custom") { f.elements.base_url.focus(); return; }
   f.elements.base_url.value = p.base_url;
   f.elements.model.value = "";
+  f.elements.fallback_models.value = "";  // another service's model names
+  showAllModels = false;
   renderModelSel([], {});
   const msg = $("#testMsg");
   if (!p.id.startsWith("ollama") && !f.elements.api_key.value) {
@@ -1287,12 +1297,15 @@ $("#providerSel").onchange = async (e) => {
 // lists models an account can no longer use (Gemini answered 404 for gemini-2.5-flash-lite), and that only
 // showed as every paragraph failing. "自行輸入…" for a server that does not list its models.
 const modelCache = {};  // base_url -> {models: [...], status: {model: result of a try}}
-const CUSTOM = "__custom__";
+const CUSTOM = "__custom__", SHOW_ALL = "__all__", SHOW_FIT = "__fit__";
 let modelCheckSeq = 0;
+let showAllModels = false;  // the menu lists only the suitable models until "顯示其他…" is picked
 const short = (m) => m.replace(/^models\//, "");
 const isFree = (m) => /:free$/.test(m);  // OpenRouter's free models
 
-// usable models first (fastest first), then the untried ones, then the ones this account can't use
+// Only the suitable models: once some have been tried, the ones that worked (fastest first); before that,
+// the untried ones (OpenRouter: its :free ones). The rest (failed, not tried yet) hide behind "顯示其他…":
+// a cloud list has 30 models of which 4 work for a free account.
 function renderModelSel(models, status = {}) {
   const sel = $("#modelSel"), input = $("#settingsForm").elements.model;
   const cur = input.value;
@@ -1315,12 +1328,21 @@ function renderModelSel(models, status = {}) {
   const items = [];
   if (cur && !models.includes(cur))
     items.push(Object.assign(h("option"), { value: cur, textContent: short(cur) + (models.length ? "（不在清單中）" : "") }));
-  items.push(...group(`可以用（${ok.length}）`, ok),
-             ...group(`要在額外請求參數設定 reasoning_effort 才能用（${fix.length}）`, fix),
-             ...group(`暫時失敗，可再試（${temp.length}）`, temp),
-             ...group(`免費模型 :free，還沒試（${untried.filter(isFree).length}）`, untried.filter(isFree)),
-             ...group(`還沒試（${untried.filter((m) => !isFree(m)).length}）`, untried.filter((m) => !isFree(m))),
-             ...group(`這個帳號不能用（${bad.length}）`, bad));
+  if (showAllModels) {
+    items.push(...group(`可以用（${ok.length}）`, ok),
+               ...group(`要在額外請求參數設定 reasoning_effort 才能用（${fix.length}）`, fix),
+               ...group(`暫時失敗，可再試（${temp.length}）`, temp),
+               ...group(`免費模型 :free，還沒試（${untried.filter(isFree).length}）`, untried.filter(isFree)),
+               ...group(`還沒試（${untried.filter((m) => !isFree(m)).length}）`, untried.filter((m) => !isFree(m))),
+               ...group(`這個帳號不能用（${bad.length}）`, bad));
+    items.push(Object.assign(h("option"), { value: SHOW_FIT, textContent: "只顯示適合的模型" }));
+  } else {
+    const fit = ok.length ? ok : untried.some(isFree) ? untried.filter(isFree) : untried;
+    const shown = cur && models.includes(cur) && !fit.includes(cur) ? [cur, ...fit] : fit;
+    items.push(...shown.map(opt));
+    const rest = models.length - shown.length;
+    if (rest > 0) items.push(Object.assign(h("option"), { value: SHOW_ALL, textContent: `顯示其他 ${rest} 個模型…` }));
+  }
   items.push(Object.assign(h("option"), { value: CUSTOM, textContent: "自行輸入…" }));
   sel.replaceChildren(...items);
   sel.value = cur || CUSTOM;
@@ -1384,6 +1406,13 @@ $("#checkAllBtn").onclick = checkAllModels;
 
 $("#modelSel").onchange = (e) => {
   const input = $("#settingsForm").elements.model, v = e.target.value;
+  if (v === SHOW_ALL || v === SHOW_FIT) {
+    showAllModels = v === SHOW_ALL;
+    const c = cachedModels();
+    renderModelSel(c.models, c.status);
+    e.target.focus();
+    return;
+  }
   input.hidden = v !== CUSTOM;
   if (v === CUSTOM) { input.value = ""; input.focus(); $("#testMsg").textContent = ""; return; }
   input.value = v;

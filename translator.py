@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter
 from pathlib import Path
 from typing import AsyncIterator
@@ -541,10 +542,40 @@ class BatchSplitter:
         return out
 
 
+# All section headings of a paper in one request: one by one they were ~16 of a 5-page paper's ~25
+# requests. Bench of 52 headings (3 papers, gemini-3.5-flash-lite): section numbers 49/49 kept, none
+# written out as content, 37/52 word for word the one-by-one answer, the rest as good or better (one by one
+# left "2.1. Model Architectures" in English). Own prompt, like the one-by-one path: no paper title (with
+# it "Abstract" made the model write an abstract) and no paragraph demos.
+HEADING_BATCH_HINT = (
+    "The user message holds the section headings of the paper, each after a marker line such as [[#1]]. "
+    "Every passage is ONLY a heading (it may be a single word such as 'Abstract'): translate each one on its "
+    "own and never write a section's content. Output the same markers in the same order, each marker on its "
+    "own line followed by the translated heading on one line. Keep section numbers such as '2.1.' or 'III.' "
+    "exactly as written. Write every marker exactly once; never merge, split, skip or reorder headings.")
+HEADING_DEMOS = (["Abstract", "1. Introduction", "2.1. Speaker Embedding Extraction", "III. EXPERIMENTAL SETUP",
+                  "Acknowledgements"],
+                 ["摘要", "1. 簡介", "2.1. Speaker Embedding 擷取", "III. 實驗設定", "致謝"])
+
+
+def heading_batchable(cfg: dict, text: str) -> bool:
+    return "translategemma" not in cfg.get("model", "").lower() and not NOTE_RE.search(text)
+
+
+def build_heading_batch_messages(cfg: dict, texts: list[str], ocr: bool = False) -> list[dict]:
+    msgs = build_messages(cfg, "", "paragraph", "", ocr)[:1]  # the system prompt alone, no title
+    msgs[0]["content"] += "\n" + HEADING_BATCH_HINT
+    msgs += [{"role": "user", "content": _batch_text(HEADING_DEMOS[0])},
+             {"role": "assistant", "content": _batch_text(HEADING_DEMOS[1])}]
+    return msgs + [{"role": "user", "content": _batch_text(texts)}]
+
+
 async def stream_batch(cfg: dict, texts: list[str], title: str, *, ocr: bool,
-                       splitter: BatchSplitter) -> AsyncIterator[tuple[int, str]]:
+                       splitter: BatchSplitter, headings: bool = False) -> AsyncIterator[tuple[int, str]]:
     budget = sum(max_tokens_for(t) for t in texts) + 16 * len(texts)
-    async for piece in stream_chat(cfg, build_batch_messages(cfg, texts, title, ocr), budget):
+    msgs = (build_heading_batch_messages(cfg, texts, ocr) if headings
+            else build_batch_messages(cfg, texts, title, ocr))
+    async for piece in stream_chat(cfg, msgs, budget):
         for item in splitter.feed(piece):
             yield item
     for item in splitter.feed("", final=True):
@@ -568,19 +599,31 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
 
     tf = ThinkFilter()
     timeout = httpx.Timeout(connect=10, read=float(cfg.get("timeout", 180)), write=30, pool=30)
-    waited = 0.0
-    while True:  # (until the response is 200: nothing has been yielded yet, so a retry is invisible)
-        r = await _http().send(_http().build_request("POST", url, json=body, headers=headers, timeout=timeout),
-                               stream=True)
+    models = [m for m in model_chain(cfg) if not _is_exhausted(url, m)]
+    if not models:
+        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(cfg)}")
+    for model in models:  # (until a response is 200: nothing has been yielded yet, so a retry is invisible)
+        body["model"] = model
+        waited = 0.0
+        while True:
+            r = await _http().send(_http().build_request("POST", url, json=body, headers=headers,
+                                                         timeout=timeout), stream=True)
+            if r.status_code == 200:
+                break
+            msg = (await r.aread()).decode("utf-8", "replace")
+            await r.aclose()
+            if _daily_used_up(r, msg):
+                _mark_exhausted(url, model, msg)
+                break
+            wait = _retry_wait(r, msg, waited)
+            if wait is None:
+                raise RuntimeError(f"LLM HTTP {r.status_code}: {_rate_limit_hint(msg) or msg[:500]}")
+            await asyncio.sleep(wait)
+            waited += wait
         if r.status_code == 200:
             break
-        msg = (await r.aread()).decode("utf-8", "replace")
-        await r.aclose()
-        wait = _retry_wait(r, msg, waited)
-        if wait is None:
-            raise RuntimeError(f"LLM HTTP {r.status_code}: {_rate_limit_hint(msg) or msg[:500]}")
-        await asyncio.sleep(wait)
-        waited += wait
+    else:  # every model of the chain is used up for today
+        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(cfg)}")
     try:
         async for line in r.aiter_lines():
             if not line.startswith("data:"):
@@ -639,6 +682,53 @@ def _retry_wait(r: httpx.Response, msg: str, waited: float) -> float | None:
         wait = min(30.0, 2.0 * 2 ** (waited // 4))  # overloaded, no hint: 2, 4, 8 … s
     wait = min(max(wait + 0.5, 1.0), 65.0)
     return wait if waited + wait <= MAX_RATE_WAIT else None
+
+
+# ---------------------------------------------------------------- daily quota: go on with another model
+# Free tiers also count requests / tokens per model per DAY (Gemini 3.5 Flash Lite: 500 requests, and 3.1
+# Flash Lite another 500 of its own). Waiting does not help there: the request goes to the next model of
+# cfg["fallback_models"] at once, and the used-up model is skipped until its quota is back.
+DAILY_RE = re.compile(r"per\s*day|PerDay|\(RPD\)|\(TPD\)", re.I)
+PACIFIC = -8 * 3600  # Gemini's daily quotas reset at midnight Pacific time (an hour later in summer: harmless)
+_exhausted: dict[tuple[str, str], float] = {}  # (base url, model) -> time its quota is back
+
+
+def model_chain(cfg: dict) -> list[str]:
+    """The model, then the fallback models in order (comma or newline separated)."""
+    raw = cfg.get("fallback_models") or ""
+    out = [cfg["model"]]
+    for m in (raw if isinstance(raw, list) else re.split(r"[,\n]", raw)):
+        if m.strip() and m.strip() not in out:
+            out.append(m.strip())
+    return out
+
+
+def _daily_used_up(r: httpx.Response, msg: str) -> bool:
+    return r.status_code == 429 and bool(DAILY_RE.search(msg) or re.search(r"limit:\s*0\b", msg))
+
+
+def _is_exhausted(url: str, model: str) -> bool:
+    return _exhausted.get((url, model), 0.0) > time.time()
+
+
+def _mark_exhausted(url: str, model: str, msg: str) -> None:
+    now = time.time()
+    until = (now + PACIFIC) // 86400 * 86400 + 86400 - PACIFIC  # next midnight, Pacific time
+    m = RETRY_IN_RE.search(msg)  # Groq's daily token budget is a rolling one: "try again in 7m12s"
+    if m and not re.search(r"PerDay", msg):
+        sec = float(m.group(2)) / (1000 if m.group(3).lower() == "ms" else 1) + 60 * int(m.group(1) or 0)
+        until = min(until, now + sec + 5)
+    if not _is_exhausted(url, model):
+        print(f"[quota] {model}: 今天的額度用完了，改用下一個備援模型（{time.strftime('%H:%M', time.localtime(until))} 恢復）",
+              flush=True)
+    _exhausted[(url, model)] = until
+
+
+def _all_used_up_msg(cfg: dict) -> str:
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    back = min(_exhausted.get((url, m), 0.0) for m in model_chain(cfg))
+    return (f"{'、'.join(model_chain(cfg))} 今天的額度都用完了，{time.strftime('%H:%M', time.localtime(back))} 恢復；"
+            f"在設定加備援模型，或換一個服務")
 
 
 async def list_models(cfg: dict) -> list[str]:

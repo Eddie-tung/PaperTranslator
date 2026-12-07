@@ -153,6 +153,8 @@
       <span class="row"><select id="modelSel" title="選了會先試翻一句，確認這個模型真的能用"></select><button type="button" id="testBtn" class="btn">測試連線</button><button type="button" id="checkAllBtn" class="btn" title="每個模型都試翻一句：哪些這個帳號（免費額度）真的能用">檢查全部</button></span>
       <input name="model" required placeholder="模型名稱" autocomplete="off" hidden>
       <small id="testMsg"></small></label>
+    <label>備援模型 <small>選填，逗號分隔。上面的模型今天的免費額度用完時，依序改用這些（同一個服務、同一把 key），額度恢復後自動換回</small>
+      <input name="fallback_models" placeholder="models/gemini-3.1-flash-lite" autocomplete="off"></label>
     <label>目標語言 <input name="target_lang" required></label>
     <label>論文領域 <small>選填，例如 speech anti-spoofing、computer vision</small><input name="field"></label>
     <label>術語表 <small>每行一個，例如 <code>spoofing = 偽造</code></small>

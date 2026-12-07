@@ -142,6 +142,7 @@ def _rich(text: str, b: dict, scale: float, max_width: float | None = None, defe
         # how far the crop reaches below the formula's baseline (PDF pt); a group image ([img, width])
         # has none of its own: its lead formula's, which is where that crop's baseline is too
         drop = f[3] if f and len(f) > 3 else 0.0
+        lead_h = f[2] / f[1] if f and len(f) > 2 and f[1] else 0.0  # height per pt of width (a group has none)
         pos = m.end()
         if i + 1 < len(matches):
             after = matches[i + 1]
@@ -158,7 +159,14 @@ def _rich(text: str, b: dict, scale: float, max_width: float | None = None, defe
             lower = drop * width / f[1] if f[1] else 0.0
             if defer is not None:
                 defer.append(dict(src=f[0], width=width, lower=lower))
-                out.append(f'<img src="{PLACEHOLDER}" width="{width:.2f}" height="1"/>')
+                # a formula clearly taller than the text ("max(0, |(f)⊤f| − τ)" with big brackets) gets a
+                # slot of its height above the baseline, so its line makes room as in the paper; a flat
+                # slot let it run into the line above
+                ratio = f[2] / f[1] if len(f) > 2 and f[1] else lead_h
+                above = width * ratio - lower
+                orig = max((p[6] for p in b.get("parts") or []), default=10.0)
+                slot = above if above > 1.15 * orig * scale else 1
+                out.append(f'<img src="{PLACEHOLDER}" width="{width:.2f}" height="{slot:.2f}"/>')
                 continue
             style = f' style="vertical-align:{-lower:.2f}pt"' if abs(lower) > 0.005 else ""
             out.append(f'<img src="{html.escape(f[0])}" width="{width:.2f}"{style}/>')
@@ -370,21 +378,25 @@ def _baseline_ratio(font_face: str, archive) -> float:
 
 
 def _page_baselines(page: pymupdf.Page) -> list[tuple[pymupdf.Rect, float]]:
-    """(line box, baseline y) of every text line of the original page."""
+    """(line box, baseline y) of every text line of the original page. Not from TeX's extension font
+    (cmex): its big brackets have their origin at the glyph's top, ~7 pt above the baseline — a line
+    holding "max(0, …)" put its Chinese 15 pt too high, onto the piece above it."""
     out = []
     for b in page.get_text("dict")["blocks"]:
         for line in b.get("lines", []):
-            if line["spans"] and line["dir"][0] > 0.9:  # horizontal lines only
-                out.append((pymupdf.Rect(line["bbox"]), max(s["origin"][1] for s in line["spans"])))
+            spans = [s for s in line["spans"] if s["text"].strip() and not re.search(r"CMEX", s["font"], re.I)]
+            if spans and line["dir"][0] > 0.9:  # horizontal lines only
+                out.append((pymupdf.Rect(line["bbox"]), max(s["origin"][1] for s in spans)))
     return out
 
 
 def _baseline_of(lines: list[tuple[pymupdf.Rect, float]], rect: pymupdf.Rect, size: float) -> float:
     """Baseline of the first text line inside `rect` (a part can hold several lines; the Chinese starts
-    where its first line did)."""
+    where its first line did). Never less than half an em below the part's top: that is a superscript
+    or a bracket piece sitting above the line, and taking it lifted the Chinese onto the text above."""
     best = None
     for r, y in lines:
-        if r.x1 < rect.x0 or r.x0 > rect.x1 or not rect.y0 - 1 <= y <= rect.y1 + 1:
+        if r.x1 < rect.x0 or r.x0 > rect.x1 or not rect.y0 + 0.5 * size <= y <= rect.y1 + 1:
             continue
         if min(r.y1, rect.y1) - max(r.y0, rect.y0) >= 0.5 * r.height and (best is None or y < best):
             best = y
@@ -416,13 +428,14 @@ def _overlaps_equation(parts: list, regions: dict[int, list[pymupdf.Rect]]) -> b
 
 
 def _merge_parts(parts: list) -> list:
-    """Consecutive parts of a paragraph that overlap on the page (one line in both: a tall inline formula
-    stretched a piece's box) become one. Overlapping parts are laid out as separate stretches, each from
-    its own top — the Chinese of one was written over the next."""
+    """Consecutive parts of a paragraph that overlap or touch on the page become one. Overlapping parts (one
+    line in both: a tall inline formula stretched a piece's box) were laid out as separate stretches, each
+    from its own top — the Chinese of one was written over the next; touching ones (a paragraph the parser
+    rejoined from pieces cut around inline formulas) each began a new line, breaking the Chinese mid-sentence."""
     out: list = []
     for p in parts:
         q = out[-1] if out else None
-        if q is not None and q[0] == p[0] and p[2] < q[4] - 1 and \
+        if q is not None and q[0] == p[0] and p[2] < q[4] + 0.4 * max(p[6], q[6]) and \
                 _x_overlap(pymupdf.Rect(q[1:5]), pymupdf.Rect(p[1:5])) > 0.5 * min(p[3] - p[1], q[3] - q[1]):
             out[-1] = [q[0], min(q[1], p[1]), min(q[2], p[2]), max(q[3], p[3]), max(q[4], p[4]),
                        q[5] + p[5], max(q[6], p[6])]

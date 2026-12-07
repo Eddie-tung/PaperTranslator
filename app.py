@@ -44,6 +44,7 @@ DEFAULT_CONFIG = {
     "lab_remote_port": 11434,  # port of the Ollama on the server (another one if you run your own)
     "api_key": "",
     "model": "gemma3:12b",  # best Taiwan wording (~30 s/paragraph on Arc 130V); qwen2.5:7b ~14 s
+    "fallback_models": "",  # used in order once the model's daily free quota is gone (translator.model_chain)
     "to_taiwan": True,      # OpenCC s2twp post-processing for 繁體 targets
     "target_lang": "繁體中文（台灣用語）",
     "field": "",
@@ -65,8 +66,8 @@ DEFAULT_CONFIG = {
     "profiles": {},
     "profile": "",
 }
-PROFILE_KEYS = ("base_url", "lab_ssh", "lab_remote_port", "api_key", "model", "concurrency", "batch_size",
-                "temperature", "extra_body", "timeout")
+PROFILE_KEYS = ("base_url", "lab_ssh", "lab_remote_port", "api_key", "model", "fallback_models", "concurrency",
+                "batch_size", "temperature", "extra_body", "timeout")
 SERVER_MODE = bool(os.environ.get("PT_UDS"))  # one user's copy on a shared server (DEPLOY.md)
 if SERVER_MODE:
     # the server's own Ollama, shared by everyone; PT_LLM_URL when it listens elsewhere
@@ -271,7 +272,7 @@ def _why_not(err: str) -> tuple[str, bool]:
 
 async def _try_model(cfg: dict, model: str, *, retry_thinking: bool = True) -> dict:
     """Translate one short sentence with this model."""
-    run = {**cfg, "model": model, "timeout": 40}
+    run = {**cfg, "model": model, "fallback_models": "", "timeout": 40}  # this model's answer, no fallback
     t0 = time.monotonic()
     out = ""
     try:
@@ -922,8 +923,31 @@ async def translate_batch(req: BatchReq):
     force = set(req.force)
     ocr = bool(meta.get("scanned"))
 
+    async def run_batch(group: list[int], headings: bool, single: list[int], again: list[int]):
+        """One batch request; items it lost go to `again` (no answer at all) or `single` (a broken one)."""
+        srcs = [source_text(meta["blocks"][i]) for i in group]
+        sp = tr.BatchSplitter(len(group))
+        async with llm_slot():
+            for i in group:
+                yield {"id": i, "start": True}
+            async for k, piece in tr.stream_batch(cfg, srcs, meta.get("title", ""), ocr=ocr, splitter=sp,
+                                                  headings=headings):
+                yield {"id": group[k], "t": piece}
+        for k, i in enumerate(group):
+            b, src = meta["blocks"][i], srcs[k]
+            full = tr.postprocess(cfg, sp.parts.get(k, ""), b["text"], b["kind"])
+            full, missing = tr.fix_tokens(src, full)
+            if k in sp.parts and not missing and not tr.missing_names(src, full) \
+                    and not tr.looks_broken(cfg, b["text"], full):
+                cache.put(tr.cache_key(cfg, key_text(meta, b)), full, tr.latest_key(cfg, key_text(meta, b)))
+                yield {"id": i, "done": True, "text": full}
+            else:  # lost in the batch: the one-by-one path, with its own retries
+                (again if k not in sp.parts else single).append(i)
+                yield {"id": i, "reset": True}
+
     async def gen():
-        batch, single = [], []
+        batch, heads, single = [], [], []
+        finished: set[int] = set()
         for i in ids:
             b = meta["blocks"][i]
             hit = None if i in force else cached_translation(cfg, meta, b)
@@ -931,35 +955,35 @@ async def translate_batch(req: BatchReq):
                 yield {"id": i, "done": True, "text": hit, "cached": True}
             elif tr.batchable(cfg, source_text(b), b["kind"]):
                 batch.append(i)
+            elif b["kind"] == "heading" and tr.heading_batchable(cfg, source_text(b)):
+                heads.append(i)  # all headings of the paper: the reader sends them in one request
             else:
                 single.append(i)
-        if len(batch) == 1:
-            single, batch = batch + single, []
-        if batch:
-            srcs = [source_text(meta["blocks"][i]) for i in batch]
-            sp = tr.BatchSplitter(len(batch))
-            try:
-                async with llm_slot():
-                    for i in batch:
-                        yield {"id": i, "start": True}
-                    async for k, piece in tr.stream_batch(cfg, srcs, meta.get("title", ""), ocr=ocr, splitter=sp):
-                        yield {"id": batch[k], "t": piece}
-            except Exception as e:
-                for i in batch + single:
-                    yield {"id": i, "error": f"{type(e).__name__}: {e}"}
-                return
-            for k, i in enumerate(batch):
-                b, src = meta["blocks"][i], srcs[k]
-                full = tr.postprocess(cfg, sp.parts.get(k, ""), b["text"], b["kind"])
-                full, missing = tr.fix_tokens(src, full)
-                if k in sp.parts and not missing and not tr.missing_names(src, full) \
-                        and not tr.looks_broken(cfg, b["text"], full):
-                    cache.put(tr.cache_key(cfg, key_text(meta, b)), full, tr.latest_key(cfg, key_text(meta, b)))
-                    yield {"id": i, "done": True, "text": full}
-                else:  # lost in the batch: the one-by-one path, with its own retries
-                    single.append(i)
-                    yield {"id": i, "reset": True}
-        for i in sorted(single):
+        for group, headings in ((batch, False), (heads, True)):
+            if len(group) == 1:
+                single.append(group[0])
+                continue
+            # a model that stops early (gemini-3.5-flash-lite once ended a 40-paragraph answer after 12):
+            # the unanswered ones get one more batch before going one request each
+            for attempt in range(2):
+                if len(group) < 2:
+                    single += group
+                    break
+                again: list[int] = []
+                try:
+                    async for ev in run_batch(group, headings, single, again):
+                        if ev.get("done"):
+                            finished.add(ev["id"])
+                        yield ev
+                except Exception as e:
+                    for i in dict.fromkeys(group + batch + heads + single):
+                        if i not in finished:
+                            yield {"id": i, "error": f"{type(e).__name__}: {e}"}
+                    return
+                group = again
+            else:
+                single += group
+        for i in sorted(set(single)):
             async for ev in translate_one(req.doc_id, meta, meta["blocks"][i], cfg, force=True):
                 yield {"id": i, **ev}
 
