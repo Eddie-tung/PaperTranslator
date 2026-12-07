@@ -396,5 +396,28 @@ def show_in_reader(app: str, doc_id: str, opened: bool):
     open_app_window(f"{app}/#doc={doc_id}")
 
 
+
+def show_docs(app: str, doc_ids: list[str]):
+    """Show papers that are already on the server (the daily push: pretranslate.py) in the reader's app
+    window, each as a tab of its own there — never as tabs of the user's browser. No reader window open:
+    one opens with the first paper, the others follow as soon as it is connected."""
+    if not doc_ids:
+        return
+    opened = need_new_window(app)
+    if opened:
+        open_app_window(f"{app}/#doc={doc_ids[0]}")
+        rest = doc_ids[1:]
+        for _ in range(40):  # wait until the new page listens; the rest then arrive as tabs
+            try:
+                if httpx.get(app + "/api/clients", timeout=3).json().get("app", 0):
+                    break
+            except (httpx.HTTPError, ValueError):
+                pass
+            time.sleep(0.5)
+    else:
+        rest = doc_ids
+    for doc_id in rest:
+        show_in_reader(app, doc_id, opened)
+
 if __name__ == "__main__":
     main()

@@ -581,9 +581,97 @@ async function markRead(dest) {
   } catch (e) { b.disabled = false; toast("歸類失敗：" + e.message, 6000); }
 }
 
-async function openDoc(id) {
+// ------------------------------------------------------------------ tabs
+// Every paper opened in this window gets a tab, like a browser's: click to switch, ✕ (or middle click) to
+// close, drag to reorder. Kept across reloads. Switching reloads the paper from the server (translations
+// are cached there) and returns to where it was scrolled.
+let tabs = store.get("tabs", []).filter((t) => t && /^[0-9a-f]{12}$/.test(t.id));  // [{id, title}]
+let dragTab = null;
+let loadingId = null;          // the paper openDoc is fetching: it counts as the shown tab meanwhile
+const dropped = new Set();     // tabs closed while their paper was still loading: not added back
+const shownId = () => (doc ? doc.id : loadingId);
+function saveTabs() { store.set("tabs", tabs); renderTabs(); }
+function addTab(d) {
+  const t = tabs.find((x) => x.id === d.id);
+  if (t) t.title = d.title; else tabs.push({ id: d.id, title: d.title });
+  saveTabs();
+}
+function closeTab(id) {
+  const i = tabs.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  tabs.splice(i, 1);
+  dropped.add(id);
+  saveTabs();
+  if (shownId() !== id) return;
+  const next = tabs[i] || tabs[i - 1];  // the neighbour to the right, else the left one (as a browser does)
+  if (next) { openDoc(next.id).catch((e) => toast(e.message)); return; }
+  openSeq++; loadingId = null;  // a paper still loading is not shown after all
   closeDoc();
-  doc = await api(`/api/docs/${id}`);
+  store.set("lastDoc", null);
+  document.title = "Paper 雙語閱讀";
+  history.replaceState(null, "", location.pathname);
+  refreshLibrary();
+}
+function renderTabs() {
+  const bar = $("#tabs");
+  bar.replaceChildren(...tabs.map((t) => {
+    const el = h("div", "tab" + (shownId() === t.id ? " on" : ""));
+    el.title = t.title; el.draggable = true; el.dataset.id = t.id;
+    const x = h("button", "x", "✕"); x.title = "關閉分頁"; x.type = "button";
+    el.append(h("span", "t", t.title), x);
+    el.onclick = (e) => {
+      if (e.target === x) { closeTab(t.id); return; }
+      if (shownId() !== t.id) openDoc(t.id).catch((err) => toast(err.message));
+    };
+    el.onauxclick = (e) => { if (e.button === 1) { e.preventDefault(); closeTab(t.id); } };
+    el.ondragstart = (e) => { dragTab = t.id; el.classList.add("dragging"); e.dataTransfer.effectAllowed = "move"; };
+    el.ondragend = () => { dragTab = null; el.classList.remove("dragging"); };
+    el.ondragover = (e) => {
+      if (!dragTab || dragTab === t.id) return;
+      e.preventDefault(); e.stopPropagation();  // not the window's "drop a PDF here"
+      const from = tabs.findIndex((x) => x.id === dragTab), to = tabs.findIndex((x) => x.id === t.id);
+      const r = el.getBoundingClientRect();
+      if ((from < to) !== (e.clientX > r.left + r.width / 2)) return;  // past the middle of the tab it moves over
+      tabs.splice(to, 0, tabs.splice(from, 1)[0]);
+      saveTabs();
+    };
+    return el;
+  }));
+  const was = bar.hidden;
+  bar.hidden = !tabs.length;
+  document.body.classList.toggle("has-tabs", !bar.hidden);
+  const on = bar.querySelector(".tab.on");
+  if (on) on.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (was !== bar.hidden) queueFit();
+}
+$("#tabs").addEventListener("wheel", (e) => {  // a mouse wheel scrolls a long row of tabs sideways
+  if (!e.deltaY) return;
+  e.preventDefault(); $("#tabs").scrollLeft += e.deltaY;
+}, { passive: false });
+
+let openSeq = 0;
+async function openDoc(id) {
+  const seq = ++openSeq;
+  closeDoc();
+  dropped.delete(id);
+  loadingId = id;
+  // its tab shows at once, in the order papers were asked for; the title comes with the paper
+  if (!tabs.some((t) => t.id === id)) tabs.push({ id, title: "載入中…" });
+  renderTabs();
+  let d;
+  try { d = await api(`/api/docs/${id}`); }
+  catch (e) {  // the paper is gone (deleted, storage limit): drop its tab
+    if (seq === openSeq) loadingId = null;
+    if (tabs.some((t) => t.id === id)) { tabs = tabs.filter((t) => t.id !== id); saveTabs(); }
+    throw e;
+  }
+  if (dropped.has(id)) { dropped.delete(id); return; }  // its tab was closed while it loaded
+  addTab(d);
+  // several papers sent at once (the daily push): each gets its tab, the last one asked for is shown
+  if (seq !== openSeq) return;
+  loadingId = null;
+  doc = d;
+  renderTabs();
   location.hash = "doc=" + id;
   store.set("lastDoc", id);
   document.title = doc.title + " — Paper 雙語閱讀";
@@ -1562,11 +1650,12 @@ $("#settingsForm").addEventListener("submit", (e) => {
 
 // drag & drop anywhere
 let dragDepth = 0;
-addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; $("#drop").hidden = false; });
-addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop").hidden = true; } });
+addEventListener("dragenter", (e) => { if (dragTab) return; e.preventDefault(); dragDepth++; $("#drop").hidden = false; });
+addEventListener("dragleave", () => { if (dragTab) return; if (--dragDepth <= 0) { dragDepth = 0; $("#drop").hidden = true; } });
 addEventListener("dragover", (e) => e.preventDefault());
 addEventListener("drop", (e) => {
-  e.preventDefault(); dragDepth = 0; $("#drop").hidden = true;
+  e.preventDefault();
+  if (dragTab) return;  // a tab being reordered, not a PDF dragDepth = 0; $("#drop").hidden = true;
   const f = e.dataTransfer.files[0];
   if (f) uploadFile(f);
 });
@@ -1786,6 +1875,7 @@ async function loadServerInfo() {
 }
 
 (async function init() {
+  renderTabs();
   fitBar();
   setMode(store.get("mode", "bi"));
   setTheme(store.get("theme", null));

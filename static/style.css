@@ -17,7 +17,8 @@
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
 html { overflow-x: hidden; }
-body { background: var(--bg); color: var(--text); font-family: var(--font); }
+body { background: var(--bg); color: var(--text); font-family: var(--font); --top: 52px; }
+body.has-tabs { --top: 88px; }  /* the tab row under the bar */
 
 /* ---------- top bar ---------- */
 #bar {
@@ -56,7 +57,7 @@ button, .btn { font: inherit; font-size: 14px; cursor: pointer; }
 
 /* ---------- library ---------- */
 #side {
-  position: fixed; top: 52px; bottom: 0; left: 0; width: 260px; overflow-y: auto; padding: 12px 8px;
+  position: fixed; top: var(--top); bottom: 0; left: 0; width: 260px; overflow-y: auto; padding: 12px 8px;
   background: var(--panel); border-right: 1px solid var(--line); transition: transform .2s;
 }
 body.side-hidden #side { transform: translateX(-100%); }
@@ -73,7 +74,7 @@ body.side-hidden #side { transform: translateX(-100%); }
 #library li:hover button { visibility: visible; }
 
 /* ---------- paper ---------- */
-#main { padding: 72px 24px 120px 284px; transition: padding .2s; }
+#main { padding: calc(var(--top) + 20px) 24px 120px 284px; transition: padding .2s; }
 body.side-hidden #main { padding-left: 24px; }
 #paper, #welcome { max-width: 880px; margin: 0 auto; }
 #welcome { margin-top: 12vh; text-align: center; }
@@ -129,13 +130,34 @@ body.mode-orig .tr, body.mode-orig .redo { display: none; }
 body.mode-tr .blk.has-tr .orig { display: none; }
 body.mode-tr .blk.has-tr .tr { color: var(--text); margin-top: 0; }
 
+/* ---------- tabs: the papers opened in this window, like a browser's tabs ---------- */
+#tabs {
+  position: fixed; top: 52px; left: 0; right: 0; height: 36px; z-index: 9; display: flex; align-items: flex-end;
+  gap: 2px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); overflow-x: auto;
+  scrollbar-width: thin;
+}
+.tab {
+  display: flex; align-items: center; gap: 6px; flex: 0 1 220px; min-width: 90px; height: 30px; padding: 0 6px 0 12px;
+  border: 1px solid transparent; border-bottom: 0; border-radius: 8px 8px 0 0; font-size: 13px; color: var(--muted);
+  cursor: pointer; user-select: none; position: relative; top: 1px;
+}
+.tab:hover { background: color-mix(in srgb, var(--bg) 55%, transparent); color: var(--text); }
+.tab.on { background: var(--bg); border-color: var(--line); color: var(--text); }
+.tab .t { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tab .x {
+  border: 0; background: none; color: var(--muted); width: 20px; height: 20px; padding: 0; border-radius: 50%;
+  font-size: 14px; line-height: 20px; flex-shrink: 0;
+}
+.tab .x:hover { background: var(--line); color: var(--text); }
+.tab.dragging { opacity: .5; }
+
 /* ---------- misc ---------- */
 #drop {
   position: fixed; inset: 0; z-index: 50; background: rgb(59 111 216 / .18); display: grid; place-items: center;
   border: 3px dashed var(--accent); font-size: 24px; font-weight: 700;
 }
 #connBar {
-  position: fixed; top: 60px; left: 50%; transform: translateX(-50%); z-index: 70; max-width: calc(100vw - 32px);
+  position: fixed; top: calc(var(--top) + 8px); left: 50%; transform: translateX(-50%); z-index: 70; max-width: calc(100vw - 32px);
   display: flex; align-items: center; gap: 12px; padding: 8px 10px 8px 16px; border-radius: 8px; font-size: 14px;
   background: var(--err); color: #fff; box-shadow: 0 4px 16px rgb(0 0 0 / .25);
 }
@@ -210,7 +232,7 @@ dialog .row { display: flex; gap: 8px; }
 }
 
 /* ---------- 原版面 / 對照: the exported PDF shown in place of the reader ---------- */
-#pdfView { position: fixed; top: 52px; bottom: 0; left: 260px; right: 0; display: flex; flex-direction: column;
+#pdfView { position: fixed; top: var(--top); bottom: 0; left: 260px; right: 0; display: flex; flex-direction: column;
   background: var(--panel); transition: left .2s; }
 body.side-hidden #pdfView { left: 0; }
 #pdfView[hidden] { display: none; }
