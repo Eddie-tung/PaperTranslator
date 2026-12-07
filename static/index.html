@@ -9,7 +9,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=26">
+<link rel="stylesheet" href="style.css?v=27">
 </head>
 <body class="mode-bi">
 <header id="bar">
@@ -32,6 +32,7 @@
     <summary class="btn" title="每天推播的論文，點一下就開">📬<span class="lbl"> 每日推薦</span></summary>
     <div class="menu-list daily-list" id="dailyList"></div>
   </details>
+  <button id="summaryBtn" class="btn" title="論文摘要：先看這篇值不值得讀" hidden>📋<span class="lbl"> 摘要</span></button>
   <button id="readBtn" class="btn" title="讀完，搬到它該放的資料夾" hidden>☐<span class="lbl"> 讀完</span></button>
   <a id="pdfLink" class="btn ghost" target="_blank" hidden>原始 PDF</a>
   <details id="exportMenu" class="menu" hidden>
@@ -116,6 +117,13 @@
 <div id="parseJobs" aria-live="polite"></div>
 <div id="connBar" hidden><span id="connMsg"></span><button type="button" id="connRetry" class="btn">重新連線</button></div>
 
+<!-- 原版面 / 對照 cover the reader: 📋 摘要 moves the summary card in here meanwhile -->
+<dialog id="sumView" class="sum-view">
+  <div class="src-head"><b>📋 論文摘要</b><span class="spacer"></span>
+    <button type="button" class="btn ghost" id="sumClose" title="關閉（Esc）">✕</button></div>
+  <div id="sumSlot"></div>
+</dialog>
+
 <dialog id="srcView" class="src-view">
   <div class="src-head"><b>原文截圖</b><span id="srcWhere" class="muted"></span><span class="spacer"></span>
     <button type="button" class="btn ghost" id="srcClose" title="關閉（Esc）">✕</button></div>
@@ -187,6 +195,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=35"></script>
+<script src="app.js?v=36"></script>
 </body>
 </html>

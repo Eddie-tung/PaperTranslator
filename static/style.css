@@ -361,6 +361,10 @@ html.pdf-mode #main { visibility: hidden; }
 #modelSel { flex: 1; min-width: 0; }
 
 /* ---------- 📋 摘要 (summary card above the paper) ---------- */
+.sum-view { width: min(880px, 94vw); max-height: 88vh; padding: 0; }
+.sum-view .src-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; }
+.sum-view #sumSlot { padding: 0 14px 14px; overflow-y: auto; max-height: calc(88vh - 56px); }
+.sum-view #summaryCard { margin: 0; }
 #summaryCard { margin: 0 0 2em; border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
   font-size: 15.5px; line-height: 1.75; }
 #summaryCard > summary { cursor: pointer; padding: 10px 14px; font-weight: 600; display: flex; gap: 8px;

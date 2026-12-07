@@ -523,6 +523,8 @@ function closeDoc() {
   }
   $("#paper").hidden = true; $("#welcome").hidden = false; $("#pdfLink").hidden = true; $("#exportMenu").hidden = true;
   $("#readBtn").hidden = true;
+  $("#summaryBtn").hidden = true;
+  closeSummaryView();
   $("#redoAllBtn").hidden = true;
   forced.clear();
   showPdfView();
@@ -678,6 +680,7 @@ async function openDoc(id) {
   document.title = doc.title + " — Paper 雙語閱讀";
   $("#pdfLink").href = `/api/docs/${id}/pdf`; $("#pdfLink").hidden = false;
   $("#exportMenu").hidden = false;
+  $("#summaryBtn").hidden = false;
   $("#redoAllBtn").hidden = false;
   refreshUnread(id);
   render();
@@ -933,6 +936,26 @@ async function makeSummary(d, force) {
   } finally {
     if (summaryCtrl === ctrl) summaryCtrl = null;
   }
+}
+
+// 📋 摘要 in the bar: in 原版面 / 對照 (the PDF covers the reader) the card itself moves into a dialog and
+// back when it closes, so a summary still being written keeps streaming into it; otherwise it scrolls up
+function openSummary() {
+  const card = $("#summaryCard");
+  if (!doc || !card) return;
+  card.open = true;
+  if (document.documentElement.classList.contains("pdf-mode")) {
+    $("#sumSlot").append(card);
+    $("#sumView").showModal();
+  } else {
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function closeSummaryView() {
+  const card = $("#sumSlot").querySelector("#summaryCard");
+  if (card) $("#paper").prepend(card);
+  if ($("#sumView").open) $("#sumView").close();
 }
 
 // The few Markdown pieces a summary uses: # / ## headings, - and 1. lists, | tables, **bold**, `code`,
@@ -1777,6 +1800,9 @@ $("#sideTabs").onclick = (e) => e.target.dataset.tab && setSideTab(e.target.data
 $("#addFolderBtn").onclick = () => addFolder().catch((e) => toast("選資料夾失敗：" + e.message));
 $("#rescanBtn").onclick = () => refreshLibrary();
 $("#readBtn").onclick = readClicked;
+$("#summaryBtn").onclick = openSummary;
+$("#sumClose").onclick = closeSummaryView;
+$("#sumView").addEventListener("close", closeSummaryView);
 $("#redoAllBtn").onclick = retranslateDoc;
 $("#dailyMenu").addEventListener("toggle", () => { if ($("#dailyMenu").open) refreshDaily(); });  // newest list
 $("#exportMenu").addEventListener("click", (e) => {
@@ -1897,7 +1923,7 @@ addEventListener("scroll", () => {
 // ------------------------------------------------------------------ ⋯ overflow
 // when the bar is wider than the window, buttons move into the ⋯ menu instead of falling off the right
 // edge. Listed in the order they give way (least used first); moving the element keeps its handlers.
-const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#readBtn"];
+const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#readBtn"];
 const homes = new Map();  // element -> comment marking its place in the bar
 const barWatch = new MutationObserver(() => queueFit());
 function fitBar() {
