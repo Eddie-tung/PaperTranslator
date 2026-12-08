@@ -1694,6 +1694,15 @@ def _operator_limits(a: dict, b: dict, lines: list[dict]) -> dict | None:
     return None
 
 
+def _full_extent(ln: dict) -> pymupdf.Rect | None:
+    """The box of a line piece's full-size glyphs (its scripts left out); None when it has none."""
+    r = pymupdf.Rect()
+    for sp in ln["spans"]:
+        if sp["size"] >= 0.85 * ln["_size"] and any(ch["c"].strip() for ch in sp.get("chars", [])):
+            r |= pymupdf.Rect(sp["bbox"])
+    return None if r.is_empty else r
+
+
 def _fragments_join(a: dict, b: dict) -> bool:
     """Are text lines a and b (a starting left of b) pieces of one printed line? Text extraction cuts a line
     around tall math into blocks of their own, out of reading order: "suppose |(v⊤" … "⋆v⋆)2 −(v⊤" …
@@ -1708,7 +1717,10 @@ def _fragments_join(a: dict, b: dict) -> bool:
         return False
     if not (a["_math"] or b["_math"]):
         return False  # math cut it; plain pieces side by side are table cells / labels ("APbox" "75")
-    if rb.x0 - ra.x1 > _join_gap(a, b) * big or min(ra.x1, rb.x1) - max(ra.x0, rb.x0) > 0.5 * min(ra.width, rb.width):
+    # "one over the other" by the full-size glyphs only: a fraction's numerator / denominator overhang the
+    # piece beside them ("4 × W" | "4 ,": the "4" under the W — the "," is on the same baseline as "×")
+    fa, fb = _full_extent(a) or ra, _full_extent(b) or rb
+    if rb.x0 - ra.x1 > _join_gap(a, b) * big or min(fa.x1, fb.x1) - max(fa.x0, fb.x0) > 0.5 * min(fa.width, fb.width):
         return False  # apart (the other column, a table cell), or one over the other
     overlap = min(ra.y1, rb.y1) - max(ra.y0, rb.y0)
     if overlap <= 0:
@@ -2852,6 +2864,27 @@ def _rule_regions(page: pymupdf.Page, body: float) -> tuple[list[pymupdf.Rect], 
     return algo_regs + zones + loose, algos, texts
 
 
+def _body_size(doc: pymupdf.Document, refzone) -> float | None:
+    """The running text's font size: the most characters, outside the reference list, counting sizes
+    within 0.3 pt as one (a justified line comes out as 9.4 / 9.5 / 9.6). Without that, an IEEE paper's
+    8 pt references and tables outweighed its body text split three ways, and its 10 pt paragraphs became
+    "headings". None when there is no text."""
+    cnt: Counter = Counter()
+    for pno, page in enumerate(list(doc)[:12]):
+        for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+            for ln in b.get("lines", []):
+                if _in_zone(refzone, pno, pymupdf.Rect(ln["bbox"])):
+                    continue
+                for sp in ln["spans"]:
+                    cnt[round(sp["size"], 1)] += len(sp["text"].strip())
+    if not cnt:
+        return None
+    near = lambda s: sum(n for t, n in cnt.items() if abs(t - s) <= 0.3)
+    centre = max(cnt, key=lambda s: (near(s), cnt[s]))
+    # the most used size inside the winning group
+    return max((s for s in cnt if abs(s - centre) <= 0.3), key=lambda s: cnt[s])
+
+
 def _reference_zone(doc: pymupdf.Document) -> tuple | None:
     """(start_page, start_y, end_page, end_y) of the reference list — from the "References" line to
     the next appendix heading (or the end). Mirrors rules.mark_references, but by position, so the
@@ -2977,6 +3010,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
         _DOC["edges"] = {k for k, n in seen.items() if n >= 3}
 
     refzone = _reference_zone(doc)
+    body = _body_size(doc, refzone) or body
 
     def in_refs(pno: int, r: pymupdf.Rect) -> bool:
         return _in_zone(refzone, pno, r)
