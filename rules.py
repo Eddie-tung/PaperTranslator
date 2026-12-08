@@ -12,8 +12,10 @@ SHADED_BOX_AS_IMAGE = True
 # Start of the reference list. The parser may give it as a heading ("6. REFERENCES"),
 # a plain paragraph (IEEE small caps) or glued to the first entry ("References Anastassiou, P.; ...").
 REF_START_RE = re.compile(r"^\s*([\dIVX]+\.?\s*)?(references|bibliography|參考文獻)\b(?!\s+(to|of|for|in|on)\b)", re.I)
-# Appendix after the references -> translate again ("A Proof of ...", "Appendix", "F ADDITIONAL TABLES")
-APPENDIX_RE = re.compile(r"^\s*(appendix|appendices|supplementary|[A-H](\.\d+)*\.?\s+[A-Z][A-Za-z])")
+# Appendix after the references -> translate again ("A Proof of ...", "Appendix", "F ADDITIONAL TABLES",
+# ACL style "9 Appendix"). The words in any case; the lettered form needs its capitals.
+APPENDIX_RE = re.compile(r"^\s*((\d{1,2}\.?\s+)?(?i:appendix|appendices|supplementary)"
+                         r"|[A-H](\.\d+)*\.?\s+[A-Z][A-Za-z])")
 
 
 def ref_start(t: str) -> tuple[bool, bool]:

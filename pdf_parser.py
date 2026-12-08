@@ -1247,7 +1247,30 @@ def _line_info(ln: dict, lead_operand: bool = False) -> dict | None:
             mt += _clean(spans[i]["text"])
             i += 1
     return {"text": t, "n": n, "math": n_math, "bold": n_bold, "mono": n_mono, "sizes": sizes,
-            "rect": pymupdf.Rect(ln["bbox"]), "mtext": mt, "runs": math}
+            "rect": pymupdf.Rect(ln["bbox"]), "mtext": mt, "runs": math, "label": _lead_label(ln["spans"])}
+
+
+def _is_bold(sp: dict) -> bool:
+    return bool(sp["flags"] & 16 or "bold" in sp["font"].lower()) and not _DOC["all_bold"]
+
+
+def _lead_label(spans: list[dict]) -> bool:
+    """The line opens with a bold run-in label: "Whisper: Pre-training is ...", "x-vector¹²: We took ...",
+    "Massively Multilingual Speech (MMS): It is ..." — each such label starts a paragraph of its own."""
+    sp = [s for s in spans if s["text"].strip()]
+    if len(sp) < 2 or not _is_bold(sp[0]):
+        return False
+    label = sp[0]["text"].strip()
+    if label.endswith(":"):  # the colon set in bold too
+        label, rest = label[:-1], sp[1:]
+    else:
+        rest = sp[1:]
+        # a footnote mark between the label and its colon
+        if re.fullmatch(r"\d{1,2}|[*†‡]", rest[0]["text"].strip()) and rest[0]["size"] < sp[0]["size"] * 0.85:
+            rest = rest[1:]
+        if not rest or not rest[0]["text"].lstrip().startswith(":"):
+            return False
+    return bool(label) and len(label) <= 50 and len(label.split()) <= 6
 
 
 def _split_at_headings(lines: list[dict], body: float) -> list[list[dict]]:
@@ -1266,7 +1289,9 @@ def _split_at_headings(lines: list[dict], body: float) -> list[list[dict]]:
     for li in lines:
         # a lone equation number "(3)" glued to the paragraph after a display equation
         head = is_head(li) or bool(re.fullmatch(r"\s*\(\d{1,3}[a-z]?\)\s*", li["text"]))
-        if not groups or head or prev_head:
+        # "…for our work." | "Whisper: Pre-training is …": a bold run-in label after a finished sentence
+        label = li.get("label") and groups and groups[-1][-1]["text"].rstrip().endswith(SENT_END)
+        if not groups or head or prev_head or label:
             groups.append([li])
         else:
             groups[-1].append(li)
@@ -1573,6 +1598,7 @@ def _text_items(page: pymupdf.Page, body_size: float) -> list[dict]:
     else:
         d = page.get_text("rawdict", flags=flags)
     _DOC["body"] = body_size
+    caps: list[dict] = []  # drop caps (see _is_drop_cap)
     if not scanned:
         _merge_line_fragments(d["blocks"])
     for b in d["blocks"]:
@@ -1594,12 +1620,41 @@ def _text_items(page: pymupdf.Page, body_size: float) -> list[dict]:
                              and ENDS_OPER_RE.search(prev["runs"][-1]["plain"]))
             li = _line_info(ln, ends_open)
             if li:
+                if _is_drop_cap(li, body_size):
+                    caps.append(li)
+                    continue
                 lines.append(li)
         for group in _split_at_headings(lines, body_size):
             item = _make_item(group, H)
             if item:
                 items.append(item)
+    _attach_drop_caps(caps, items)
     return items
+
+
+def _is_drop_cap(li: dict, body: float) -> bool:
+    """IEEE's ornamental initial: "A" set over two or three lines, then "S the basic feature extractor…".
+    PyMuPDF often puts it in the block of the heading above ("1 INTRODUCTION A")."""
+    return bool(re.fullmatch(r"\s*[A-Z]\s*", li["text"])) and max(s for s, _ in li["sizes"]) > body * 2
+
+
+def _attach_drop_caps(caps: list[dict], items: list[dict]) -> None:
+    """Give each initial back to the paragraph that starts just right of it, as the first letter of its
+    first word ("A" + "S the basic" -> "AS the basic"). An initial with no such paragraph is dropped."""
+    for cap in caps:
+        r = cap["rect"]
+        it = next((t for t in items if r.x1 - 3 <= t["rect"].x0 + 15 and t["rect"].x0 - r.x1 < 15
+                   and r.y0 - 5 <= t["rect"].y0 <= r.y1 and t["rect"].x0 > r.x0), None)
+        if it is None:
+            # the paragraph's first lines are indented past the initial, later ones are not: x0 is left of it
+            it = next((t for t in items if t["rect"].contains(pymupdf.Rect(r.x1 + 2, r.y0 + 2, r.x1 + 6, r.y1 - 2))
+                       and abs(t["rect"].x0 - r.x0) < 3), None)
+        if it is None:
+            continue
+        letter = cap["text"].strip()
+        it["text"] = letter + it["text"]
+        it["mtext"] = letter + it["mtext"]
+        it["rect"] = it["rect"] | r
 
 
 RELATION_EDGE = set("=<>≤≥≈≠≡∝∈∉⊂⊆:→←↦")
@@ -3087,6 +3142,19 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
 
     raw = [it for it in raw if not is_repeat(it)]
 
+    # reference entries hang: an entry's first line starts at the column's left edge, the rest are indented.
+    # A piece that starts indented is the rest of the entry before it, cut off by a column / page break
+    # ("…Jose A." | "Gonzalez, and Angel M. Gomez. 2019. …") — even when the cut fell after a period
+    ref_left: dict[tuple, float] = {}
+    for it in raw:
+        if it.get("in_refs") and it["kind"] == "paragraph":
+            k = (it["page"], it.get("col"))
+            ref_left[k] = min(ref_left.get(k, 1e9), it["rect"].x0)
+
+    def hanging(prev: dict, it: dict) -> bool:
+        return bool(prev.get("in_refs") and it.get("in_refs")
+                    and it["rect"].x0 > ref_left.get((it["page"], it.get("col")), 1e9) + 0.5 * body)
+
     # merge paragraphs broken by columns / pages / figures
     blocks: list[dict] = []
     last_para_idx = None
@@ -3095,7 +3163,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
             between = blocks[last_para_idx + 1:]
             only_floats = all(x["kind"] in FLOATS for x in between)
             prev = blocks[last_para_idx]
-            if only_floats and _should_merge(prev, it, body):
+            if only_floats and (hanging(prev, it) or _should_merge(prev, it, body)):
                 prev["text"] = _join_paragraphs(prev["text"], it["text"])
                 prev["mtext"] = _join_paragraphs(prev.get("mtext", prev["text"]), it.get("mtext", it["text"]))
                 prev["runs"] = prev.get("runs", []) + it.get("runs", [])

@@ -318,12 +318,15 @@ def split_text(text: str, weights: list[int], groups: dict | None = None) -> lis
 def _keep_original(src: str, tr: str) -> bool:
     """Leave the PDF untouched where a rewrite would only hurt: equations the parser took for text
     (translation has no Chinese) and table rows (mostly numbers) — their typeset original is better."""
-    cjk = sum("一" <= c <= "鿿" for c in tr)
-    if cjk < 2:
+    # one character is enough: a caption with an English title ("圖 1：Modeling Approaches") is translated
+    if not any("一" <= c <= "鿿" for c in tr):
         return True
+    # a table row is mostly numbers: "VAN-B2 26.6 5.0 82.8". A sentence full of numbers still has more
+    # words than numbers ("Manuscript received April 19, 2005; revised …", "input size 512 × 512 for …")
     toks = src.split()
     numeric = sum(any(ch.isdigit() for ch in t) for t in toks)
-    return len(toks) >= 4 and numeric / len(toks) > 0.3
+    words = sum(bool(re.search(r"[A-Za-z]{3,}", t)) for t in toks)
+    return len(toks) >= 4 and numeric / len(toks) > 0.3 and words < numeric
 
 
 HEADING_NO_RE = re.compile(r"^\s*(?:(?P<roman>[IVX]+)\.|(?P<letter>[A-Z])\.|(?P<num>\d+(?:\.\d+)*)\.?)\s")
