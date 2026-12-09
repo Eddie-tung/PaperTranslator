@@ -1,7 +1,7 @@
 ﻿# 設定實驗室伺服器的 SSH 金鑰登入（只需要做一次）。由「設定實驗室帳號.bat」啟動。
 #  1. 問帳號  2. 已經能免密碼登入就直接完成  3. 否則把公鑰裝到伺服器（輸入一次密碼）
 #  4. 確認免密碼登入成功  5. 把帳號寫進翻譯程式的設定
-param([string]$HostName = "server.example.com")
+param([string]$HostName = "")  # 預設伺服器：留空 = 一律輸入 帳號@位址
 $root = $PSScriptRoot
 $key = Join-Path $env:USERPROFILE ".ssh\id_ed25519"
 $py = if (Test-Path (Join-Path $root "python\python.exe")) { Join-Path $root "python\python.exe" } else { Join-Path $root ".venv\Scripts\python.exe" }
@@ -17,9 +17,11 @@ if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
     Write-Host "找不到 ssh：請到 Windows「設定 > 系統 > 選用功能」新增「OpenSSH 用戶端」後再執行一次。" -ForegroundColor Red
     exit 1
 }
-Write-Host "用實驗室伺服器 $HostName ：只輸入帳號。用別台伺服器：輸入 帳號@位址（例如 yourname@140.113.1.23）"
+if ($HostName) { Write-Host "用 $HostName ：只輸入帳號。用別台伺服器：輸入 帳號@位址（例如 yourname@192.0.2.10）" }
+else { Write-Host "輸入 帳號@伺服器位址（例如 yourname@192.0.2.10；位址請問實驗室管理員）" }
 $user = (Read-Host "帳號").Trim()
 if (-not $user) { Write-Host "沒有輸入帳號。"; exit 1 }
+if (-not $HostName -and $user -notmatch "@") { Write-Host "請輸入完整的 帳號@伺服器位址。" -ForegroundColor Red; exit 1 }
 $target = if ($user -match "@") { $user } else { "$user@$HostName" }
 
 Write-Host "檢查是否已經可以免密碼登入 $target ..."
@@ -33,7 +35,7 @@ if (Test-KeyLogin $target) {
     Get-Content "$key.pub" | & ssh -o StrictHostKeyChecking=accept-new $target "umask 077; mkdir -p ~/.ssh && tr -d '\r' >> ~/.ssh/authorized_keys"
     if (-not (Test-KeyLogin $target)) {
         Write-Host ""
-        Write-Host "還是無法免密碼登入。請確認帳號密碼正確、網路可以連到 $HostName（校外需先連學校 VPN），再執行一次。" -ForegroundColor Red
+        Write-Host "還是無法免密碼登入。請確認帳號密碼正確、網路可以連到 $target（校外需先連學校 VPN），再執行一次。" -ForegroundColor Red
         exit 1
     }
     Write-Host "金鑰設定完成，之後都不用再輸入密碼。" -ForegroundColor Green
