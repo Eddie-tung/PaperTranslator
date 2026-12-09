@@ -526,6 +526,7 @@ function closeDoc() {
   $("#summaryBtn").hidden = true;
   closeSummaryView();
   $("#redoAllBtn").hidden = true;
+  $("#reparseBtn").hidden = true;
   forced.clear();
   showPdfView();
   updateProgress();
@@ -682,6 +683,7 @@ async function openDoc(id) {
   $("#exportMenu").hidden = false;
   $("#summaryBtn").hidden = false;
   $("#redoAllBtn").hidden = false;
+  $("#reparseBtn").hidden = false;
   refreshUnread(id);
   render();
   showPdfView();
@@ -1193,6 +1195,25 @@ function retranslateDoc() {
   }
   translateAll = true;
   pump();
+}
+
+// ⟲ 重新解析: parse the PDF again with the current parser (paragraphs cut wrong, 對照 missing parts).
+// Block ids change, so translations in flight are stopped first; the server carries finished ones over
+// (tr_migrate) and the paper is opened again on the new blocks.
+async function reparseDoc() {
+  if (!doc) return;
+  if (!confirm(`重新解析「${doc.title}」？
+用目前的解析程式重切段落、圖片和公式；已翻好的譯文會搬過去，不用重翻。`)) return;
+  const id = doc.id, name = doc.title;
+  for (const c of running.values()) c.abort();
+  running.clear(); pending.clear(); translateAll = false;
+  $("#reparseBtn").disabled = true;
+  try {
+    await withProgress(name, (job) => api(`/api/docs/${id}/reparse?job=${job}`, { method: "POST" }));
+    toast("重新解析完成");
+  } catch (e) { toast("重新解析失敗：" + e.message); }
+  finally { $("#reparseBtn").disabled = false; }
+  await openDoc(id);
 }
 
 function pump() {
@@ -1834,6 +1855,7 @@ $("#summaryBtn").onclick = openSummary;
 $("#sumClose").onclick = closeSummaryView;
 $("#sumView").addEventListener("close", closeSummaryView);
 $("#redoAllBtn").onclick = retranslateDoc;
+$("#reparseBtn").onclick = reparseDoc;
 $("#dailyMenu").addEventListener("toggle", () => { if ($("#dailyMenu").open) refreshDaily(); });  // newest list
 $("#exportMenu").addEventListener("click", (e) => {
   const mode = e.target.dataset && e.target.dataset.mode;
@@ -1953,7 +1975,7 @@ addEventListener("scroll", () => {
 // ------------------------------------------------------------------ ⋯ overflow
 // when the bar is wider than the window, buttons move into the ⋯ menu instead of falling off the right
 // edge. Listed in the order they give way (least used first); moving the element keeps its handlers.
-const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#readBtn"];
+const OVERFLOW = ["#urlForm", "#redoAllBtn", "#reparseBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#readBtn"];
 const homes = new Map();  // element -> comment marking its place in the bar
 const barWatch = new MutationObserver(() => queueFit());
 function fitBar() {

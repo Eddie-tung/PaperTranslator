@@ -26,6 +26,7 @@ import rules
 CAPTION_RE = re.compile(r"^\s*(?:(?:\([a-h]\)\s*[^().:;]{1,50}?\s+){2,6})?"
                         r"((fig\.?|figure|table|tab\.|algorithm)\s*[0-9IVX]+\s*[:.|]|(?-i:TABLE\s+[0-9IVX]+\b))", re.I)
 FRONT_END_RE = re.compile(r"^\s*(abstract|index terms|keywords|\d?\.?\s*introduction)\b", re.I)
+ABSTRACT_TAIL_RE = re.compile(r"\s(?:Abstract|ABSTRACT)\s*[-—:.]?\s*$")
 NUM_HEADING_RE = re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|([A-H]\.))\s+\S")
 # stricter: a short section number followed by a Capitalised word
 SPLIT_HEADING_RE = re.compile(r"^\s*((\d{1,2}(\.\d{1,2}){0,3}\.?)|([IVX]{1,5}\.)|([A-H]\.))\s+[A-Z]")
@@ -3221,7 +3222,18 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
 
     # front matter = everything on page 1 ABOVE "Abstract"/"Introduction" (by position, not reading
     # order: authors set in two columns would otherwise land after the left-column Abstract)
-    front_end = next((i for i, b in enumerate(blocks) if b["page"] == 0 and FRONT_END_RE.match(b.get("text", ""))), None)
+    front_end = None
+    for i, b in enumerate(blocks):
+        if b["page"] != 0:
+            continue
+        if FRONT_END_RE.match(b.get("text", "")):
+            front_end = i
+            break
+        # Interspeech: the centred "Abstract" heading comes out on the e-mail line's block
+        # ("…@ia.ac.cn Abstract"): the abstract starts right after it, not at "1. Introduction"
+        if ABSTRACT_TAIL_RE.search(b.get("text", "")) and i + 1 < len(blocks) and blocks[i + 1]["page"] == 0:
+            front_end = i + 1
+            break
     if front_end is not None:
         top = blocks[front_end]["rect"].y0
         above = [b for b in blocks[front_end + 1:]
