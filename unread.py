@@ -5,7 +5,7 @@
 dest 相對於 unread_dir 的上一層（例如 Paper_research）。由寫入未讀的程式（paper_digest 的
 local_sync.py）決定；沒登記的檔案退回 <daily_dir>/YYYY-MM，沒設 daily_dir 就放 <上一層>/已讀。
 按「讀完」時：搬檔、刪 manifest 那筆、更新 daily_dir/history.json 的路徑（📬 每日推薦 才找得到）。
-類別資料夾（設定 category_dirs，預設 anti-spoofing/papers）底下的子資料夾會列成選單，讀完時可以改放別類。
+類別資料夾（設定 category_dirs，預設 anti-spoofing/papers 和 paper）本身與其子資料夾會列成選單，讀完時可以改放別類。
 """
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ def _choices(base: Path, default: Path, category_dirs: list[str]) -> list[Path]:
         root = (base / c).resolve()
         if root != base and base not in root.parents or not root.is_dir():
             continue
+        out.append(root)  # 類別資料夾本身也能放（例如沒分子資料夾的 paper/）
         out += sorted((d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".")),
                       key=lambda d: d.name.lower())
     seen, uniq = set(), []
