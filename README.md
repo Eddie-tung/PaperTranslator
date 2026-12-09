@@ -160,3 +160,8 @@ PDF 是瀏覽器帶著你的登入 cookie 下載的，所以 IEEE / ACM 等需�
 
 除錯解析結果：`python pdf_parser.py some.pdf` 會列出每個區塊的類型。
 開發時存檔任何 `.py`，執行中的伺服器會自動重新啟動（`dev_reload.py`）；網頁右上角「⟳ 連線 → 重新啟動伺服器」也可以手動重啟。
+
+## 授權
+
+程式碼採用 [MIT License](LICENSE)。repo 裡附帶的第三方檔案各有自己的授權：Noto 字型是 SIL OFL 1.1（[fonts/OFL.txt](fonts/OFL.txt)），
+Temml 是 MIT，DocLayout-YOLO 的模型權重是 Apache-2.0。詳見 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
