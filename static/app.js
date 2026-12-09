@@ -513,6 +513,7 @@ async function openUrl(url) {
 function closeDoc() {
   for (const c of running.values()) c.abort();
   running.clear(); pending.clear(); near.clear(); els.clear();
+  if (summaryCtrl) { summaryCtrl.abort(); summaryCtrl = null; }
   observer && observer.disconnect();
   doc = null; translateAll = false;
   if (preview) {  // an export preview belongs to the paper it was opened on
@@ -522,7 +523,10 @@ function closeDoc() {
   }
   $("#paper").hidden = true; $("#welcome").hidden = false; $("#pdfLink").hidden = true; $("#exportMenu").hidden = true;
   $("#readBtn").hidden = true;
+  $("#summaryBtn").hidden = true;
+  closeSummaryView();
   $("#redoAllBtn").hidden = true;
+  $("#reparseBtn").hidden = true;
   forced.clear();
   showPdfView();
   updateProgress();
@@ -677,13 +681,20 @@ async function openDoc(id) {
   document.title = doc.title + " — Paper 雙語閱讀";
   $("#pdfLink").href = `/api/docs/${id}/pdf`; $("#pdfLink").hidden = false;
   $("#exportMenu").hidden = false;
+  $("#summaryBtn").hidden = false;
   $("#redoAllBtn").hidden = false;
+  $("#reparseBtn").hidden = false;
   refreshUnread(id);
   render();
   showPdfView();
   refreshLibrary();
-  // translate the whole paper in the background; nextId() still serves on-screen paragraphs first
-  translateAll = cfg.auto_translate !== false;
+  // translate the whole paper in the background; nextId() still serves on-screen paragraphs first.
+  // A paper without a 📋 摘要 gets one first (asked for before any translation, so it is first in the
+  // server's queue); the rest of the paper waits for it: read it, and 暫停 if the paper isn't worth it
+  translateAll = false;
+  loadSummary(d).then(() => {
+    if (doc === d) { translateAll = cfg.auto_translate !== false; pump(); }
+  });
   pump();
   const y = store.get("scroll:" + id, 0);
   requestAnimationFrame(() => window.scrollTo(0, y));
@@ -800,6 +811,7 @@ function render() {
   const art = $("#paper");
   art.replaceChildren();
   observer = new IntersectionObserver(onIntersect, { rootMargin: "900px 0px" });
+  art.append(summaryCard());
   let lastPage = 0;
   for (const b of doc.blocks) {
     if (b.page !== lastPage) {
@@ -842,6 +854,188 @@ function render() {
   $("#welcome").hidden = true;
   art.hidden = false;
   updateProgress();
+}
+
+// ------------------------------------------------------------------ 📋 摘要
+// One request with the whole paper (summary.py, the paper-summary skill's template): problem, method,
+// results, limits — enough to decide whether the paper is worth reading. A <pdf>.summary.md that Claude
+// wrote with the skill is shown instead of making one.
+let summaryCtrl = null;
+
+function summaryCard() {
+  const card = h("details");
+  card.id = "summaryCard";
+  card.open = store.get("summaryOpen", true);
+  card.addEventListener("toggle", () => store.set("summaryOpen", card.open));
+  const head = h("summary");
+  head.append(h("span", null, "📋 論文摘要"), h("span", "sum-meta"), h("span", "sum-act"));
+  card.append(head, h("div", "sum-body"));
+  return card;
+}
+
+function showSummary(s, { loading = false, error = "" } = {}) {
+  const card = $("#summaryCard");
+  if (!card) return;
+  const body = card.querySelector(".sum-body"), meta = card.querySelector(".sum-meta");
+  const act = card.querySelector(".sum-act");
+  act.replaceChildren();
+  body.classList.toggle("loading", loading);
+  if (error) {
+    body.replaceChildren(h("p", "err", "摘要失敗：" + error));
+  } else if (s && s.text) {
+    body.innerHTML = mdToHtml(s.text);
+  } else if (!loading) {
+    body.replaceChildren(h("p", "muted", "還沒有摘要。"));
+  } else body.replaceChildren();
+  if (loading) meta.textContent = "產生中…";
+  else if (s && s.text) {
+    const when = s.at ? new Date(s.at * 1000).toLocaleDateString() : "";
+    meta.textContent = `${s.model || ""}${when ? " · " + when : ""}${s.cut ? " · 論文太長，後段未讀" : ""}`;
+  } else meta.textContent = "";
+  if (loading) return;
+  const btn = (label, title, fn) => {
+    const b = h("button", "btn ghost", label);
+    b.title = title; b.type = "button";
+    b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); fn(); };
+    act.append(b);
+  };
+  if (!s || !s.text || error) btn("產生摘要", "用目前的翻譯模型摘要整篇（1 個請求）", () => makeSummary(doc, false));
+  else if (s.source !== "skill") btn("↻", "重新摘要（用目前的模型）", () => makeSummary(doc, true));
+}
+
+async function loadSummary(d) {
+  let s = null;
+  try { s = await api(`/api/docs/${d.id}/summary`); } catch { return; }
+  if (doc !== d) return;
+  if (s && s.text) { showSummary(s); return; }
+  showSummary(null);
+  if (cfg.auto_summary !== false) await makeSummary(d, false);
+}
+
+async function makeSummary(d, force) {
+  if (!d) return;
+  if (summaryCtrl) summaryCtrl.abort();
+  const ctrl = summaryCtrl = new AbortController();
+  const card = $("#summaryCard");
+  if (card) card.open = true;
+  let text = "";
+  showSummary(null, { loading: true });
+  try {
+    const r = await fetch(`/api/docs/${d.id}/summary`, {
+      method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    for await (const ev of sseEvents(r)) {
+      if (doc !== d) return;
+      if (ev.reset) { text = ""; showSummary(null, { loading: true }); }
+      else if (ev.t) { text += ev.t; showSummary({ text }, { loading: true }); }
+      else if (ev.error) { showSummary(null, { error: ev.error }); return; }
+      else if (ev.done) { showSummary(ev); return; }
+    }
+    throw new Error("伺服器沒有回傳摘要");
+  } catch (e) {
+    if (e.name !== "AbortError" && doc === d) showSummary(null, { error: e.message });
+  } finally {
+    if (summaryCtrl === ctrl) summaryCtrl = null;
+  }
+}
+
+// 📋 摘要 in the bar: in 原版面 / 對照 (the PDF covers the reader) the card itself moves into a dialog and
+// back when it closes, so a summary still being written keeps streaming into it; otherwise it scrolls up
+function openSummary() {
+  const card = $("#summaryCard");
+  if (!doc || !card) return;
+  card.open = true;
+  if (document.documentElement.classList.contains("pdf-mode")) {
+    $("#sumSlot").append(card);
+    $("#sumView").showModal();
+  } else {
+    card.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function closeSummaryView() {
+  const card = $("#sumSlot").querySelector("#summaryCard");
+  if (card) $("#paper").prepend(card);
+  if ($("#sumView").open) $("#sumView").close();
+}
+
+// The few Markdown pieces a summary uses: # / ## headings, - and 1. lists, | tables, **bold**, `code`,
+// [links](https://…), and LaTeX math ($…$, $$…$$, \(…\), \[…\]) drawn as MathML by Temml
+// (static/vendor/temml). Math is taken out first (a "|" in it must not split a table row, a "*" not make
+// bold) and put back last; the rest is escaped, and only http(s) links become <a>.
+const MATH_TOKEN = /\u0001(\d+)\u0001/g;
+const DISPLAY_MATH = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g;
+// $x$ but not "$5 and $10": no space just inside the dollars, no digit / letter right after the closing one
+const INLINE_MATH = /\\\((.+?)\\\)|(?<![\\$\w])\$(?!\s)((?:\\.|[^$\\\n])+?)(?<!\s)\$(?![\w$])/g;
+
+function texToMathML(tex, display) {
+  if (!window.temml) return `<code>${mdInline(tex)}</code>`;
+  try {
+    return temml.renderToString(tex.trim(), { displayMode: display, throwOnError: true, annotate: true });
+  } catch { return `<code>${mdInline(tex)}</code>`; }
+}
+
+function takeMath(md, maths) {
+  const keep = (tex, display) => { maths.push(texToMathML(tex, display)); return `\u0001${maths.length - 1}\u0001`; };
+  return md
+    .replace(DISPLAY_MATH, (_, a, b) => "\n" + keep(a ?? b, true) + "\n")
+    .replace(INLINE_MATH, (_, a, b) => keep(a ?? b, false));
+}
+
+function mdInline(t) {
+  t = t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return t
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s（(：])(https?:\/\/[^\s<)）]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+}
+
+function mdToHtml(md) {
+  const maths = [];
+  md = takeMath(md.replace(/^<!--.*?-->\s*/s, ""), maths);
+  const out = [];
+  let list = null, table = null;
+  const close = () => {
+    if (list) { out.push(`</${list}>`); list = null; }
+    if (table) { out.push("</table>"); table = null; }
+  };
+  for (const raw of md.split("\n")) {
+    const line = raw.trimEnd();
+    let m;
+    if (/^\s*\|/.test(line)) {
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) continue;  // the |---|---| row
+      if (!table) { close(); out.push("<table>"); table = "head"; }
+      const cells = line.trim().replace(/^\||\|$/g, "").split("|").map((c) => mdInline(c.trim()));
+      const tag = table === "head" ? "th" : "td";
+      out.push("<tr>" + cells.map((c) => `<${tag}>${c}</${tag}>`).join("") + "</tr>");
+      table = "body";
+      continue;
+    }
+    if (table) close();
+    // a $$…$$ line after a list item belongs to that item (else "2." would restart the list at 1.)
+    if (list && /^\s*\u0001\d+\u0001\s*$/.test(line) && out[out.length - 1].endsWith("</li>")) {
+      out[out.length - 1] = out[out.length - 1].slice(0, -5) + line.trim() + "</li>";
+      continue;
+    }
+    if (list && !line.trim()) continue;  // a blank line inside a list (around a formula) doesn't end it
+    if ((m = line.match(/^(#{1,3})\s+(.*)/))) {
+      close();
+      const n = Math.min(2, m[1].length);
+      out.push(`<h${n}>${mdInline(m[2])}</h${n}>`);
+    } else if ((m = line.match(/^\s*[-*]\s+(.*)/))) {
+      if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; }
+      out.push(`<li>${mdInline(m[1])}</li>`);
+    } else if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) {
+      if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; }
+      out.push(`<li>${mdInline(m[1])}</li>`);
+    } else if (!line.trim()) close();
+    else { close(); out.push(`<p>${mdInline(line)}</p>`); }
+  }
+  close();
+  return out.join("").replace(MATH_TOKEN, (_, i) => maths[+i]);
 }
 
 // ------------------------------------------------------------------ 原文截圖
@@ -1001,6 +1195,25 @@ function retranslateDoc() {
   }
   translateAll = true;
   pump();
+}
+
+// ⟲ 重新解析: parse the PDF again with the current parser (paragraphs cut wrong, 對照 missing parts).
+// Block ids change, so translations in flight are stopped first; the server carries finished ones over
+// (tr_migrate) and the paper is opened again on the new blocks.
+async function reparseDoc() {
+  if (!doc) return;
+  if (!confirm(`重新解析「${doc.title}」？
+用目前的解析程式重切段落、圖片和公式；已翻好的譯文會搬過去，不用重翻。`)) return;
+  const id = doc.id, name = doc.title;
+  for (const c of running.values()) c.abort();
+  running.clear(); pending.clear(); translateAll = false;
+  $("#reparseBtn").disabled = true;
+  try {
+    await withProgress(name, (job) => api(`/api/docs/${id}/reparse?job=${job}`, { method: "POST" }));
+    toast("重新解析完成");
+  } catch (e) { toast("重新解析失敗：" + e.message); }
+  finally { $("#reparseBtn").disabled = false; }
+  await openDoc(id);
 }
 
 function pump() {
@@ -1209,20 +1422,19 @@ function fillSettings() {
   for (const [k, v] of Object.entries(cfg)) {
     const el = f.elements[k];
     if (!el) continue;
-    if (el.type === "checkbox") el.checked = !!v; else el.value = v ?? "";
+    if (el.type === "checkbox") el.checked = !!v;
+    else el.value = k === "extra_body" && v && typeof v === "object" ? JSON.stringify(v) : v ?? "";
   }
   fillProfileSel();
   $("#testMsg").textContent = "";
   renderProviders();
-  showAllModels = false;
-  const c = modelCache[cfg.base_url];
-  renderModelSel(c ? c.models : [], c ? c.status : {});
-  if (!c) loadModels();
+  resetModelCheck();
+  providersReady.then(loadModels);
 }
 
 // ------------------------------------------------------------------ service (provider) menu
 // static/providers.json: name, Base URL, what its free tier is like, where to get a key. Picking one fills the
-// URL; the model menu below then asks that service for its models, so new models show up on their own.
+// URL; the model menu displays the text models that passed a translation probe.
 let providers = [];
 const providersReady = fetch("providers.json").then((r) => r.json()).then((d) => { providers = d.providers; })
   .catch(() => {});
@@ -1232,7 +1444,6 @@ const providerOf = (url) => providers.find((p) => p.base_url && trimUrl(p.base_u
   || providers.find((p) => p.id === "custom");
 
 function showProvider(p) {
-  const f = $("#settingsForm");
   $("#sshRow").hidden = !p?.ssh;
   $("#baseUrlRow").hidden = !!p && p.id !== "custom";
   const local = p && p.id.startsWith("ollama");
@@ -1245,7 +1456,6 @@ function showProvider(p) {
                                                           textContent: "到這裡申請 API Key" });
     kh.replaceChildren(a, "（自己貼上；只存在這台電腦的 data/config.json）");
   } else kh.textContent = "本機模型通常留空";
-  if (local) f.elements.api_key.value = f.elements.api_key.value;  // (kept: a profile may need it later)
 }
 
 async function renderProviders() {
@@ -1260,21 +1470,20 @@ async function renderProviders() {
 $("#providerSel").onchange = async (e) => {
   const p = providers.find((x) => x.id === e.target.value), f = $("#settingsForm");
   if (p.id !== "custom") {
-    // one profile per service, each with its own key / model / batch size: a profile already on this
-    // service is switched to; otherwise a new one named after the service starts (the Gemini key must
-    // never go to Groq because the menu was changed inside the Gemini profile)
-    const same = Object.keys(cfg.profiles || {}).find((n) => trimUrl(cfg.profiles[n].base_url) === trimUrl(p.base_url));
-    if (same) {
-      if (same !== cfg.profile) { await useProfile(same); fillSettings(); }
-      else showProvider(p);
+    const url = trimUrl(p.base_url);
+    if (trimUrl(f.elements.base_url.value) === url) {
+      showProvider(p);
       return;
     }
-    let name = p.name.replace(/（.*）/, ""), k = 2;
-    while (cfg.profiles[name]) name = `${p.name} ${k++}`;
-    const sel = $("#profileSel");
-    sel.append(Object.assign(h("option"), { value: name, textContent: name + "（未儲存）" }));
-    sel.value = name;
-    f.elements.profile.value = name;
+    if (Object.hasOwn(cfg.profiles, f.elements.profile.value)) {
+      const same = Object.keys(cfg.profiles).find((n) => trimUrl(cfg.profiles[n].base_url) === url);
+      if (same) {
+        await useProfile(same);
+        fillSettings();
+        return;
+      }
+      draftProfile(availableProfileName(p.name.replace(/（.*）/, "")));
+    }
     f.elements.api_key.value = "";
   }
   showProvider(p);
@@ -1282,142 +1491,107 @@ $("#providerSel").onchange = async (e) => {
   f.elements.base_url.value = p.base_url;
   f.elements.model.value = "";
   f.elements.fallback_models.value = "";  // another service's model names
-  showAllModels = false;
-  renderModelSel([], {});
-  const msg = $("#testMsg");
-  if (!p.id.startsWith("ollama") && !f.elements.api_key.value) {
-    msg.className = ""; msg.textContent = "貼上 API Key 後按「測試連線」，就會列出這家的模型";
-    return;
-  }
-  await testConnection();
+  resetModelCheck();
+  await loadModels();
 };
 
 // ------------------------------------------------------------------ model menu
-// The service's text models in a menu; picking one first translates a sentence with it: a cloud service
-// lists models an account can no longer use (Gemini answered 404 for gemini-2.5-flash-lite), and that only
-// showed as every paragraph failing. "自行輸入…" for a server that does not list its models.
-const modelCache = {};  // base_url -> {models: [...], status: {model: result of a try}}
-const CUSTOM = "__custom__", SHOW_ALL = "__all__", SHOW_FIT = "__fit__";
-let modelCheckSeq = 0;
-let showAllModels = false;  // the menu lists only the suitable models until "顯示其他…" is picked
+// Only the models that translated a test sentence with this key, fastest first (a service without a key,
+// such as Ollama: all its text models). A key never checked before is checked by itself; 重新檢查 does it again.
+const CUSTOM = "__custom__";
+let modelSeq = 0;  // a newer load / check makes the answer of an older one stale
+let checkedKey = null;  // the service + key the menu shows: pasting the same key again checks nothing
 const short = (m) => m.replace(/^models\//, "");
-const isFree = (m) => /:free$/.test(m);  // OpenRouter's free models
+const keyId = () => {
+  const f = $("#settingsForm").elements;
+  return trimUrl(f.base_url.value) + "|" + f.api_key.value.trim();
+};
+const needsKey = () => {
+  const f = $("#settingsForm").elements;
+  return !!providerOf(f.base_url.value)?.key_url && !f.api_key.value.trim();
+};
+const postJSON = (path, body) => api(path, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+});
 
-// Only the suitable models: once some have been tried, the ones that worked (fastest first); before that,
-// the untried ones (OpenRouter: its :free ones). The rest (failed, not tried yet) hide behind "顯示其他…":
-// a cloud list has 30 models of which 4 work for a free account.
-function renderModelSel(models, status = {}) {
-  const sel = $("#modelSel"), input = $("#settingsForm").elements.model;
-  const cur = input.value;
-  const opt = (m) => {
-    const st = status[m];
-    const tag = !st ? "" : st.ok ? `　✓ ${st.secs} 秒` : `　✗ ${st.error.split(/[：（(]/)[0]}`;
-    return Object.assign(h("option"), { value: m, textContent: short(m) + tag, title: st && !st.ok ? st.error : "" });
-  };
-  const group = (label, list) => {
-    if (!list.length) return [];
-    const g = Object.assign(document.createElement("optgroup"), { label });
-    g.append(...list.map(opt));
-    return [g];
-  };
-  const ok = models.filter((m) => status[m]?.ok).sort((a, b) => status[a].secs - status[b].secs);
-  const fix = models.filter((m) => status[m] && !status[m].ok && status[m].fix);  // thinking: works with a setting
-  const temp = models.filter((m) => status[m] && !status[m].ok && status[m].temp);  // 429 / 5xx / timeout
-  const bad = models.filter((m) => status[m] && !status[m].ok && !status[m].fix && !status[m].temp);
-  const untried = models.filter((m) => !status[m]);
-  const items = [];
-  if (cur && !models.includes(cur))
-    items.push(Object.assign(h("option"), { value: cur, textContent: short(cur) + (models.length ? "（不在清單中）" : "") }));
-  if (showAllModels) {
-    items.push(...group(`可以用（${ok.length}）`, ok),
-               ...group(`要在額外請求參數設定 reasoning_effort 才能用（${fix.length}）`, fix),
-               ...group(`暫時失敗，可再試（${temp.length}）`, temp),
-               ...group(`免費模型 :free，還沒試（${untried.filter(isFree).length}）`, untried.filter(isFree)),
-               ...group(`還沒試（${untried.filter((m) => !isFree(m)).length}）`, untried.filter((m) => !isFree(m))),
-               ...group(`這個帳號不能用（${bad.length}）`, bad));
-    items.push(Object.assign(h("option"), { value: SHOW_FIT, textContent: "只顯示適合的模型" }));
-  } else {
-    const fit = ok.length ? ok : untried.some(isFree) ? untried.filter(isFree) : untried;
-    const shown = cur && models.includes(cur) && !fit.includes(cur) ? [cur, ...fit] : fit;
-    items.push(...shown.map(opt));
-    const rest = models.length - shown.length;
-    if (rest > 0) items.push(Object.assign(h("option"), { value: SHOW_ALL, textContent: `顯示其他 ${rest} 個模型…` }));
-  }
-  items.push(Object.assign(h("option"), { value: CUSTOM, textContent: "自行輸入…" }));
-  sel.replaceChildren(...items);
-  sel.value = cur || CUSTOM;
-  input.hidden = sel.value !== CUSTOM;
+function renderModelSel(models = [], secs = {}) {
+  const sel = $("#modelSel"), f = $("#settingsForm").elements, cur = f.model.value;
+  const custom = providerOf(f.base_url.value)?.id === "custom";
+  const opts = models.map((m) => Object.assign(h("option"), {
+    value: m, textContent: short(m) + (secs[m] != null ? `　${secs[m]} 秒` : ""),
+  }));
+  if (!models.length && !custom)
+    opts.push(Object.assign(h("option"), {
+      value: "", disabled: true, textContent: $("#testBtn").disabled ? "檢查中…" : "還沒有可用的模型" }));
+  if (custom) opts.push(Object.assign(h("option"), { value: CUSTOM, textContent: "自行輸入…" }));
+  sel.replaceChildren(...opts);
+  const same = models.find((m) => short(m) === short(cur));
+  sel.value = same || (custom && cur ? CUSTOM : models[0] || (custom ? CUSTOM : ""));
+  if (sel.value && sel.value !== CUSTOM) f.model.value = sel.value;  // the saved model failed: the fastest one
+  f.model.hidden = sel.value !== CUSTOM;
 }
 
-function cachedModels() {
-  const c = modelCache[$("#settingsForm").elements.base_url.value];
-  return c || { models: [], status: {} };
+function resetModelCheck() {
+  ++modelSeq;
+  checkedKey = null;
+  $("#testBtn").disabled = false;
+  $("#testMsg").textContent = "";
+  renderModelSel();
 }
 
+// the menu as last checked for this key; a key not checked yet is checked now
 async function loadModels() {
-  const url = cfg.base_url;
+  const msg = $("#testMsg"), data = settingsPayload();
+  if (!data) return;
+  if (needsKey()) { renderModelSel(); msg.className = ""; msg.textContent = "貼上 API Key 後會自動檢查能用的模型"; return; }
+  const seq = ++modelSeq, id = keyId();
+  checkedKey = id;  // (the menu is this key's from now on, even when its check fails)
   try {
-    const r = await api("/api/models");
-    modelCache[url] = { models: r.models, status: r.status || {} };
-    if ($("#settings").open && $("#settingsForm").elements.base_url.value === url) renderModelSel(r.models, r.status);
-    return r.models;
-  } catch { return null; }  // (測試連線 shows the reason)
+    const r = await postJSON("/api/models", { settings: data });
+    if (seq !== modelSeq || id !== keyId()) return;  // another profile / key is in the form by now
+    renderModelSel(r.models, r.secs);
+    if (!r.checked) await checkModels();
+  } catch (e) {
+    if (seq === modelSeq && id === keyId()) { msg.className = "bad"; msg.textContent = e.message; }
+  }
 }
 
-async function checkModel(model) {
-  const msg = $("#testMsg"), seq = ++modelCheckSeq;
-  msg.className = ""; msg.textContent = `試翻一句中（${short(model)}）…`;
-  await saveConfig(false);  // the server tries the URL / key in the form
-  const r = await api("/api/models/check", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }),
-  }).catch((e) => ({ ok: false, error: e.message }));
-  const c = cachedModels();
-  c.status[model] = r;
-  if (seq !== modelCheckSeq) return;  // another model was picked meanwhile
-  renderModelSel(c.models, c.status);
-  msg.className = r.ok ? "ok" : "bad";
-  msg.textContent = r.ok ? `✓ 可以用，試翻 ${r.secs} 秒：${r.sample}` : `✗ 這個模型不能用：${r.error}`;
-}
-
-// 檢查全部: each model of the list translates one sentence — which ones this (free) account can really use
-async function checkAllModels() {
-  const msg = $("#testMsg"), btn = $("#checkAllBtn");
-  await saveConfig(false);
-  let c = cachedModels();
-  if (!c.models.length) { await loadModels(); c = cachedModels(); }
-  if (!c.models.length) { msg.className = "bad"; msg.textContent = "拿不到模型清單：先按「測試連線」"; return; }
-  const todo = c.models.some(isFree) ? c.models.filter(isFree) : c.models;
-  if (!confirm(`每個模型試翻一句，共 ${todo.length} 次請求（每個模型的免費額度各算一次）。開始？`)) return;
-  btn.disabled = true; ++modelCheckSeq;
-  msg.className = ""; msg.textContent = `檢查 ${todo.length} 個模型中，約 ${Math.ceil(todo.length / 4) * 4} 秒…`;
+async function checkModels() {
+  const msg = $("#testMsg"), btn = $("#testBtn"), data = settingsPayload();
+  if (!data) return;
+  if (needsKey()) { msg.className = "bad"; msg.textContent = "先貼上 API Key"; return; }
+  const seq = ++modelSeq, id = keyId();
+  checkedKey = id;
+  btn.disabled = true;
+  if (!$("#modelSel").value) renderModelSel();  // (a key with a menu keeps it while it is checked again)
+  msg.className = "";
+  msg.textContent = data.api_key ? "檢查這把 Key 能用哪些模型（每個模型試翻一句，約一分鐘）…" : "讀取模型清單…";
   try {
-    const r = await api("/api/models/check_all", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ models: todo }),
-    });
-    Object.assign(c.status, r.status);
-    renderModelSel(c.models, c.status);
-    const n = Object.values(r.status).filter((x) => x.ok).length;
-    msg.className = "ok";
-    msg.textContent = `${n} / ${todo.length} 個模型可以用（選單最上面，最快的在前）`;
-  } catch (e) { msg.className = "bad"; msg.textContent = e.message; }
-  btn.disabled = false;
+    const r = await postJSON("/api/models/check", { settings: data });
+    if (seq !== modelSeq || id !== keyId()) return;
+    renderModelSel(r.models, r.secs);
+    msg.className = r.models.length ? "ok" : "bad";
+    msg.textContent = !r.models.length ? `沒有可用的模型：${(r.errors || []).join("、") || "清單是空的"}`
+      : r.tested ? `✓ ${r.models.length} / ${r.tested} 個模型可以用（最快的在最上面）` : `${r.models.length} 個模型`;
+  } catch (e) {
+    if (seq === modelSeq && id === keyId()) { msg.className = "bad"; msg.textContent = e.message; }
+  } finally {
+    if (seq === modelSeq) btn.disabled = false;
+  }
 }
-$("#checkAllBtn").onclick = checkAllModels;
 
 $("#modelSel").onchange = (e) => {
   const input = $("#settingsForm").elements.model, v = e.target.value;
-  if (v === SHOW_ALL || v === SHOW_FIT) {
-    showAllModels = v === SHOW_ALL;
-    const c = cachedModels();
-    renderModelSel(c.models, c.status);
-    e.target.focus();
-    return;
-  }
   input.hidden = v !== CUSTOM;
-  if (v === CUSTOM) { input.value = ""; input.focus(); $("#testMsg").textContent = ""; return; }
+  if (v === CUSTOM) { input.value = ""; input.focus(); return; }
   input.value = v;
-  checkModel(v);
 };
+
+// a new key: check it (paste, or typed and left)
+const keyChanged = () => { if (keyId() !== checkedKey) loadModels(); };
+$("#apiKey").addEventListener("change", keyChanged);
+$("#apiKey").addEventListener("paste", () => setTimeout(keyChanged, 0));
+$("#settingsForm").elements.base_url.addEventListener("input", resetModelCheck);
 
 function fillProfileSel() {
   const sel = $("#profileSel");
@@ -1460,7 +1634,7 @@ async function useProfile(name) {
 
 $("#profileSel").onchange = async (e) => {
   const name = e.target.value;
-  if (!cfg.profiles[name]) {  // a new one not saved yet: the form keeps what it shows
+  if (!Object.hasOwn(cfg.profiles, name)) {  // a new one not saved yet: the form keeps what it shows
     $("#settingsForm").elements.profile.value = name;
     return;
   }
@@ -1468,22 +1642,47 @@ $("#profileSel").onchange = async (e) => {
   fillSettings();  // (edits not saved yet in the form are dropped, as when switching pages)
 };
 
-$("#profileNew").onclick = () => {
-  const name = (prompt("新設定檔名稱（例如 Gemini、Groq）：") || "").trim().slice(0, 40);
-  if (!name) return;
-  if (cfg.profiles[name]) { toast("已經有這個名稱"); return; }
+function availableProfileName(base, numbered = false) {
+  let name = base.slice(0, 40);
+  if (!numbered && !Object.hasOwn(cfg.profiles, name)) return name;
+  let number = 2;
+  do {
+    const suffix = ` ${number++}`;
+    name = base.slice(0, 40 - suffix.length) + suffix;
+  } while (Object.hasOwn(cfg.profiles, name));
+  return name;
+}
+
+function draftProfile(name) {
+  fillProfileSel();
   const sel = $("#profileSel");
   sel.append(Object.assign(h("option"), { value: name, textContent: name + "（未儲存）" }));
   sel.value = name;
   $("#settingsForm").elements.profile.value = name;
+  $("#profileDel").disabled = false;
   $("#testMsg").textContent = "";
+}
+
+function nameNewProfile(suggestion = "") {
+  const name = (prompt("新設定檔名稱（例如 Gemini 工作、Gemini 個人）", suggestion) || "").trim().slice(0, 40).trimEnd();
+  if (!name) return false;
+  if (Object.hasOwn(cfg.profiles, name)) { toast("已經有這個名稱"); return false; }
+  draftProfile(name);
+  $("#settingsForm").elements.api_key.value = "";
+  resetModelCheck();
+  return true;
+}
+
+$("#profileNew").onclick = () => {
+  if (!nameNewProfile()) return;
+  const f = $("#settingsForm");
   toast("先複製了目前的設定：改好 URL、API Key、模型後按「儲存」", 6000);
-  $("#settingsForm").elements.base_url.focus();
+  (f.elements.base_url.parentElement.hidden ? $("#providerSel") : f.elements.base_url).focus();
 };
 
 $("#profileDel").onclick = async () => {
   const name = $("#profileSel").value;
-  if (!cfg.profiles[name]) { fillSettings(); return; }  // the unsaved new one: just drop it
+  if (!Object.hasOwn(cfg.profiles, name)) { fillSettings(); return; }  // the unsaved new one: just drop it
   if (!confirm(`刪除設定檔「${name}」？`)) return;
   cfg = await api("/api/profile/delete", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
@@ -1492,29 +1691,28 @@ $("#profileDel").onclick = async () => {
   fillSettings();
 };
 
-async function testConnection() {
-  const f = $("#settingsForm"), msg = $("#testMsg");
-  msg.className = ""; msg.textContent = "連線中…";
-  // save the URL / key first so the server tests what is in the form
-  await saveConfig(false);
-  try {
-    const { models, status } = await api("/api/models");
-    modelCache[f.elements.base_url.value] = { models, status: status || {} };
-    renderModelSel(models, status || {});
-    msg.className = "ok";
-    msg.textContent = `連線成功，${models.length} 個模型`;
-    if (f.elements.model.value) await checkModel(f.elements.model.value);  // listed is not usable
-  } catch (e) { msg.className = "bad"; msg.textContent = e.message; }
-}
-
-async function saveConfig(close = true) {
+function settingsPayload() {
   const f = $("#settingsForm");
   const data = {};
   for (const el of f.elements) {
     if (!el.name) continue;
     data[el.name] = el.type === "checkbox" ? el.checked : el.type === "number" ? +el.value : el.value;
   }
-  if (data.extra_body) { try { JSON.parse(data.extra_body); } catch { toast("額外請求參數不是合法 JSON"); return; } }
+  data.api_key = data.api_key.trim();
+  data.base_url = data.base_url.trim();
+  if (data.extra_body.trim()) {
+    try {
+      const extra = JSON.parse(data.extra_body);
+      if (!extra || typeof extra !== "object" || Array.isArray(extra)) throw new Error();
+    } catch { toast("額外請求參數必須是 JSON 物件"); return; }
+  }
+  return data;
+}
+
+async function saveConfig() {
+  const data = settingsPayload();
+  if (!data) return;
+  if (!data.model.trim()) { toast("先選一個模型"); return; }
   cfg = await api("/api/config", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
   });
@@ -1522,7 +1720,8 @@ async function saveConfig(close = true) {
   renderProfiles();
   fillProfileSel();  // a new profile is saved now
   refreshDaily();  // 每日推薦資料夾 may have changed
-  if (close && doc) openDoc(doc.id);  // cache keys depend on model/lang -> reload translations
+  if (doc) openDoc(doc.id);  // cache keys depend on model/lang -> reload translations
+  return true;
 }
 
 // ------------------------------------------------------------------ wiring
@@ -1638,7 +1837,11 @@ $("#sideTabs").onclick = (e) => e.target.dataset.tab && setSideTab(e.target.data
 $("#addFolderBtn").onclick = () => addFolder().catch((e) => toast("選資料夾失敗：" + e.message));
 $("#rescanBtn").onclick = () => refreshLibrary();
 $("#readBtn").onclick = readClicked;
+$("#summaryBtn").onclick = openSummary;
+$("#sumClose").onclick = closeSummaryView;
+$("#sumView").addEventListener("close", closeSummaryView);
 $("#redoAllBtn").onclick = retranslateDoc;
+$("#reparseBtn").onclick = reparseDoc;
 $("#dailyMenu").addEventListener("toggle", () => { if ($("#dailyMenu").open) refreshDaily(); });  // newest list
 $("#exportMenu").addEventListener("click", (e) => {
   const mode = e.target.dataset && e.target.dataset.mode;
@@ -1662,7 +1865,7 @@ $("#pdfAllBtn").onclick = () => {
   updateProgress();
 };
 $("#pdfClose").onclick = closePreview;
-$("#testBtn").onclick = testConnection;
+$("#testBtn").onclick = checkModels;
 $("#quitBtn").onclick = async () => {
   // started without a window (開啟翻譯程式.vbs / right-click menu) there is no window to close
   if (!confirm("關閉翻譯程式？\n（譯文都已存好；之後雙擊「開啟翻譯程式.vbs」或用右鍵開 PDF 就會再啟動）")) return;
@@ -1674,7 +1877,9 @@ $("#quitBtn").onclick = async () => {
   toast("翻譯程式已關閉。要再用時，從開始選單開「Paper 雙語閱讀」或右鍵開 PDF", 60000);
 };
 $("#settingsForm").addEventListener("submit", (e) => {
-  if (e.submitter && e.submitter.value === "save") saveConfig(true);
+  if (e.submitter?.value !== "save") return;
+  e.preventDefault();
+  saveConfig().then((saved) => { if (saved) $("#settings").close(); }).catch((error) => toast(error.message));
 });
 
 // drag & drop anywhere
@@ -1758,7 +1963,7 @@ addEventListener("scroll", () => {
 // ------------------------------------------------------------------ ⋯ overflow
 // when the bar is wider than the window, buttons move into the ⋯ menu instead of falling off the right
 // edge. Listed in the order they give way (least used first); moving the element keeps its handlers.
-const OVERFLOW = ["#urlForm", "#redoAllBtn", "#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#readBtn"];
+const OVERFLOW = ["#urlForm", "#redoAllBtn", "#reparseBtn","#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#readBtn"];
 const homes = new Map();  // element -> comment marking its place in the bar
 const barWatch = new MutationObserver(() => queueFit());
 function fitBar() {

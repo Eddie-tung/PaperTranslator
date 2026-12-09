@@ -9,7 +9,7 @@
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="icon" type="image/png" sizes="512x512" href="icon-512.png">
 <link rel="apple-touch-icon" href="icon-192.png">
-<link rel="stylesheet" href="style.css?v=25">
+<link rel="stylesheet" href="style.css?v=30">
 </head>
 <body class="mode-bi">
 <header id="bar">
@@ -26,12 +26,14 @@
   </div>
   <button id="allBtn" class="btn" title="暫停 / 繼續背景翻譯整篇（畫面上的段落一律會翻）">全部翻譯</button>
   <button id="redoAllBtn" class="btn ghost" title="整篇用目前的設定重新翻譯（不用快取）" hidden>↻ 整篇重翻</button>
+  <button id="reparseBtn" class="btn ghost" title="重新解析這篇 PDF（段落切錯、對照沒對到時用；已翻好的譯文會保留）" hidden>⟲<span class="lbl"> 重新解析</span></button>
   <span id="progress"></span>
   <span class="spacer"></span>
   <details id="dailyMenu" class="menu" hidden>
     <summary class="btn" title="每天推播的論文，點一下就開">📬<span class="lbl"> 每日推薦</span></summary>
     <div class="menu-list daily-list" id="dailyList"></div>
   </details>
+  <button id="summaryBtn" class="btn" title="論文摘要：先看這篇值不值得讀" hidden>📋<span class="lbl"> 摘要</span></button>
   <button id="readBtn" class="btn" title="讀完，搬到它該放的資料夾" hidden>☐<span class="lbl"> 讀完</span></button>
   <a id="pdfLink" class="btn ghost" target="_blank" hidden>原始 PDF</a>
   <details id="exportMenu" class="menu" hidden>
@@ -116,6 +118,13 @@
 <div id="parseJobs" aria-live="polite"></div>
 <div id="connBar" hidden><span id="connMsg"></span><button type="button" id="connRetry" class="btn">重新連線</button></div>
 
+<!-- 原版面 / 對照 cover the reader: 📋 摘要 moves the summary card in here meanwhile -->
+<dialog id="sumView" class="sum-view">
+  <div class="src-head"><b>📋 論文摘要</b><span class="spacer"></span>
+    <button type="button" class="btn ghost" id="sumClose" title="關閉（Esc）">✕</button></div>
+  <div id="sumSlot"></div>
+</dialog>
+
 <dialog id="srcView" class="src-view">
   <div class="src-head"><b>原文截圖</b><span id="srcWhere" class="muted"></span><span class="spacer"></span>
     <button type="button" class="btn ghost" id="srcClose" title="關閉（Esc）">✕</button></div>
@@ -148,10 +157,10 @@
         <input name="lab_remote_port" type="number" min="1" max="65535"></label>
     </div>
     <label id="keyRow">API Key <small id="keyHint">本機模型通常留空</small>
-      <input name="api_key" type="password" autocomplete="off"></label>
+      <input id="apiKey" name="api_key" type="password" autocomplete="off"></label>
     <label>模型
-      <span class="row"><select id="modelSel" title="選了會先試翻一句，確認這個模型真的能用"></select><button type="button" id="testBtn" class="btn">測試連線</button><button type="button" id="checkAllBtn" class="btn" title="每個模型都試翻一句：哪些這個帳號（免費額度）真的能用">檢查全部</button></span>
-      <input name="model" required placeholder="模型名稱" autocomplete="off" hidden>
+      <span class="row"><select id="modelSel" title="這把 Key 試翻成功的模型（最快的在最上面）"></select><button type="button" id="testBtn" class="btn" title="每個模型再試翻一句，更新能用的清單">重新檢查</button></span>
+      <input name="model" placeholder="模型名稱" autocomplete="off" hidden>
       <small id="testMsg"></small></label>
     <label>備援模型 <small>選填，逗號分隔。上面的模型今天的免費額度用完時，依序改用這些（同一個服務、同一把 key），額度恢復後自動換回</small>
       <input name="fallback_models" placeholder="models/gemini-3.1-flash-lite" autocomplete="off"></label>
@@ -167,6 +176,7 @@
         <option value="jhenghei">微軟正黑體</option>
       </select></label>
     <label class="check"><input type="checkbox" name="auto_translate"> 開啟論文後自動翻譯全文 <small>畫面上的段落優先，其餘依序在背景翻譯</small></label>
+    <label class="check"><input type="checkbox" name="auto_summary"> 開啟論文時自動產生 📋 摘要 <small>每篇只用 1 個請求；摘要好了才開始背景翻譯全文，看完覺得不用讀可以按「暫停」省額度</small></label>
     <div class="grid2">
       <label>同時翻譯段落數 <input name="concurrency" type="number" min="1" max="16"></label>
       <label>Temperature <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
@@ -186,6 +196,7 @@
   </form>
 </dialog>
 
-<script src="app.js?v=35"></script>
+<script src="vendor/temml/temml.min.js"></script>
+<script src="app.js?v=48"></script>
 </body>
 </html>

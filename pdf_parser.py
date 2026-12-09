@@ -26,6 +26,7 @@ import rules
 CAPTION_RE = re.compile(r"^\s*(?:(?:\([a-h]\)\s*[^().:;]{1,50}?\s+){2,6})?"
                         r"((fig\.?|figure|table|tab\.|algorithm)\s*[0-9IVX]+\s*[:.|]|(?-i:TABLE\s+[0-9IVX]+\b))", re.I)
 FRONT_END_RE = re.compile(r"^\s*(abstract|index terms|keywords|\d?\.?\s*introduction)\b", re.I)
+ABSTRACT_TAIL_RE = re.compile(r"\s(?:Abstract|ABSTRACT)\s*[-—:.]?\s*$")
 NUM_HEADING_RE = re.compile(r"^\s*((\d+(\.\d+)*\.?)|([IVX]+\.)|([A-H]\.))\s+\S")
 # stricter: a short section number followed by a Capitalised word
 SPLIT_HEADING_RE = re.compile(r"^\s*((\d{1,2}(\.\d{1,2}){0,3}\.?)|([IVX]{1,5}\.)|([A-H]\.))\s+[A-Z]")
@@ -1247,7 +1248,30 @@ def _line_info(ln: dict, lead_operand: bool = False) -> dict | None:
             mt += _clean(spans[i]["text"])
             i += 1
     return {"text": t, "n": n, "math": n_math, "bold": n_bold, "mono": n_mono, "sizes": sizes,
-            "rect": pymupdf.Rect(ln["bbox"]), "mtext": mt, "runs": math}
+            "rect": pymupdf.Rect(ln["bbox"]), "mtext": mt, "runs": math, "label": _lead_label(ln["spans"])}
+
+
+def _is_bold(sp: dict) -> bool:
+    return bool(sp["flags"] & 16 or "bold" in sp["font"].lower()) and not _DOC["all_bold"]
+
+
+def _lead_label(spans: list[dict]) -> bool:
+    """The line opens with a bold run-in label: "Whisper: Pre-training is ...", "x-vector¹²: We took ...",
+    "Massively Multilingual Speech (MMS): It is ..." — each such label starts a paragraph of its own."""
+    sp = [s for s in spans if s["text"].strip()]
+    if len(sp) < 2 or not _is_bold(sp[0]):
+        return False
+    label = sp[0]["text"].strip()
+    if label.endswith(":"):  # the colon set in bold too
+        label, rest = label[:-1], sp[1:]
+    else:
+        rest = sp[1:]
+        # a footnote mark between the label and its colon
+        if re.fullmatch(r"\d{1,2}|[*†‡]", rest[0]["text"].strip()) and rest[0]["size"] < sp[0]["size"] * 0.85:
+            rest = rest[1:]
+        if not rest or not rest[0]["text"].lstrip().startswith(":"):
+            return False
+    return bool(label) and len(label) <= 50 and len(label.split()) <= 6
 
 
 def _split_at_headings(lines: list[dict], body: float) -> list[list[dict]]:
@@ -1266,7 +1290,9 @@ def _split_at_headings(lines: list[dict], body: float) -> list[list[dict]]:
     for li in lines:
         # a lone equation number "(3)" glued to the paragraph after a display equation
         head = is_head(li) or bool(re.fullmatch(r"\s*\(\d{1,3}[a-z]?\)\s*", li["text"]))
-        if not groups or head or prev_head:
+        # "…for our work." | "Whisper: Pre-training is …": a bold run-in label after a finished sentence
+        label = li.get("label") and groups and groups[-1][-1]["text"].rstrip().endswith(SENT_END)
+        if not groups or head or prev_head or label:
             groups.append([li])
         else:
             groups[-1].append(li)
@@ -1573,6 +1599,7 @@ def _text_items(page: pymupdf.Page, body_size: float) -> list[dict]:
     else:
         d = page.get_text("rawdict", flags=flags)
     _DOC["body"] = body_size
+    caps: list[dict] = []  # drop caps (see _is_drop_cap)
     if not scanned:
         _merge_line_fragments(d["blocks"])
     for b in d["blocks"]:
@@ -1594,12 +1621,41 @@ def _text_items(page: pymupdf.Page, body_size: float) -> list[dict]:
                              and ENDS_OPER_RE.search(prev["runs"][-1]["plain"]))
             li = _line_info(ln, ends_open)
             if li:
+                if _is_drop_cap(li, body_size):
+                    caps.append(li)
+                    continue
                 lines.append(li)
         for group in _split_at_headings(lines, body_size):
             item = _make_item(group, H)
             if item:
                 items.append(item)
+    _attach_drop_caps(caps, items)
     return items
+
+
+def _is_drop_cap(li: dict, body: float) -> bool:
+    """IEEE's ornamental initial: "A" set over two or three lines, then "S the basic feature extractor…".
+    PyMuPDF often puts it in the block of the heading above ("1 INTRODUCTION A")."""
+    return bool(re.fullmatch(r"\s*[A-Z]\s*", li["text"])) and max(s for s, _ in li["sizes"]) > body * 2
+
+
+def _attach_drop_caps(caps: list[dict], items: list[dict]) -> None:
+    """Give each initial back to the paragraph that starts just right of it, as the first letter of its
+    first word ("A" + "S the basic" -> "AS the basic"). An initial with no such paragraph is dropped."""
+    for cap in caps:
+        r = cap["rect"]
+        it = next((t for t in items if r.x1 - 3 <= t["rect"].x0 + 15 and t["rect"].x0 - r.x1 < 15
+                   and r.y0 - 5 <= t["rect"].y0 <= r.y1 and t["rect"].x0 > r.x0), None)
+        if it is None:
+            # the paragraph's first lines are indented past the initial, later ones are not: x0 is left of it
+            it = next((t for t in items if t["rect"].contains(pymupdf.Rect(r.x1 + 2, r.y0 + 2, r.x1 + 6, r.y1 - 2))
+                       and abs(t["rect"].x0 - r.x0) < 3), None)
+        if it is None:
+            continue
+        letter = cap["text"].strip()
+        it["text"] = letter + it["text"]
+        it["mtext"] = letter + it["mtext"]
+        it["rect"] = it["rect"] | r
 
 
 RELATION_EDGE = set("=<>≤≥≈≠≡∝∈∉⊂⊆:→←↦")
@@ -1639,6 +1695,15 @@ def _operator_limits(a: dict, b: dict, lines: list[dict]) -> dict | None:
     return None
 
 
+def _full_extent(ln: dict) -> pymupdf.Rect | None:
+    """The box of a line piece's full-size glyphs (its scripts left out); None when it has none."""
+    r = pymupdf.Rect()
+    for sp in ln["spans"]:
+        if sp["size"] >= 0.85 * ln["_size"] and any(ch["c"].strip() for ch in sp.get("chars", [])):
+            r |= pymupdf.Rect(sp["bbox"])
+    return None if r.is_empty else r
+
+
 def _fragments_join(a: dict, b: dict) -> bool:
     """Are text lines a and b (a starting left of b) pieces of one printed line? Text extraction cuts a line
     around tall math into blocks of their own, out of reading order: "suppose |(v⊤" … "⋆v⋆)2 −(v⊤" …
@@ -1653,7 +1718,10 @@ def _fragments_join(a: dict, b: dict) -> bool:
         return False
     if not (a["_math"] or b["_math"]):
         return False  # math cut it; plain pieces side by side are table cells / labels ("APbox" "75")
-    if rb.x0 - ra.x1 > _join_gap(a, b) * big or min(ra.x1, rb.x1) - max(ra.x0, rb.x0) > 0.5 * min(ra.width, rb.width):
+    # "one over the other" by the full-size glyphs only: a fraction's numerator / denominator overhang the
+    # piece beside them ("4 × W" | "4 ,": the "4" under the W — the "," is on the same baseline as "×")
+    fa, fb = _full_extent(a) or ra, _full_extent(b) or rb
+    if rb.x0 - ra.x1 > _join_gap(a, b) * big or min(fa.x1, fb.x1) - max(fa.x0, fb.x0) > 0.5 * min(fa.width, fb.width):
         return False  # apart (the other column, a table cell), or one over the other
     overlap = min(ra.y1, rb.y1) - max(ra.y0, rb.y0)
     if overlap <= 0:
@@ -2797,6 +2865,27 @@ def _rule_regions(page: pymupdf.Page, body: float) -> tuple[list[pymupdf.Rect], 
     return algo_regs + zones + loose, algos, texts
 
 
+def _body_size(doc: pymupdf.Document, refzone) -> float | None:
+    """The running text's font size: the most characters, outside the reference list, counting sizes
+    within 0.3 pt as one (a justified line comes out as 9.4 / 9.5 / 9.6). Without that, an IEEE paper's
+    8 pt references and tables outweighed its body text split three ways, and its 10 pt paragraphs became
+    "headings". None when there is no text."""
+    cnt: Counter = Counter()
+    for pno, page in enumerate(list(doc)[:12]):
+        for b in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+            for ln in b.get("lines", []):
+                if _in_zone(refzone, pno, pymupdf.Rect(ln["bbox"])):
+                    continue
+                for sp in ln["spans"]:
+                    cnt[round(sp["size"], 1)] += len(sp["text"].strip())
+    if not cnt:
+        return None
+    near = lambda s: sum(n for t, n in cnt.items() if abs(t - s) <= 0.3)
+    centre = max(cnt, key=lambda s: (near(s), cnt[s]))
+    # the most used size inside the winning group
+    return max((s for s in cnt if abs(s - centre) <= 0.3), key=lambda s: cnt[s])
+
+
 def _reference_zone(doc: pymupdf.Document) -> tuple | None:
     """(start_page, start_y, end_page, end_y) of the reference list — from the "References" line to
     the next appendix heading (or the end). Mirrors rules.mark_references, but by position, so the
@@ -2922,6 +3011,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
         _DOC["edges"] = {k for k, n in seen.items() if n >= 3}
 
     refzone = _reference_zone(doc)
+    body = _body_size(doc, refzone) or body
 
     def in_refs(pno: int, r: pymupdf.Rect) -> bool:
         return _in_zone(refzone, pno, r)
@@ -3087,6 +3177,19 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
 
     raw = [it for it in raw if not is_repeat(it)]
 
+    # reference entries hang: an entry's first line starts at the column's left edge, the rest are indented.
+    # A piece that starts indented is the rest of the entry before it, cut off by a column / page break
+    # ("…Jose A." | "Gonzalez, and Angel M. Gomez. 2019. …") — even when the cut fell after a period
+    ref_left: dict[tuple, float] = {}
+    for it in raw:
+        if it.get("in_refs") and it["kind"] == "paragraph":
+            k = (it["page"], it.get("col"))
+            ref_left[k] = min(ref_left.get(k, 1e9), it["rect"].x0)
+
+    def hanging(prev: dict, it: dict) -> bool:
+        return bool(prev.get("in_refs") and it.get("in_refs")
+                    and it["rect"].x0 > ref_left.get((it["page"], it.get("col")), 1e9) + 0.5 * body)
+
     # merge paragraphs broken by columns / pages / figures
     blocks: list[dict] = []
     last_para_idx = None
@@ -3095,7 +3198,7 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
             between = blocks[last_para_idx + 1:]
             only_floats = all(x["kind"] in FLOATS for x in between)
             prev = blocks[last_para_idx]
-            if only_floats and _should_merge(prev, it, body):
+            if only_floats and (hanging(prev, it) or _should_merge(prev, it, body)):
                 prev["text"] = _join_paragraphs(prev["text"], it["text"])
                 prev["mtext"] = _join_paragraphs(prev.get("mtext", prev["text"]), it.get("mtext", it["text"]))
                 prev["runs"] = prev.get("runs", []) + it.get("runs", [])
@@ -3119,7 +3222,18 @@ def _parse_pdf(pdf_path: str | Path, out_dir: str | Path, use_layout: bool | Non
 
     # front matter = everything on page 1 ABOVE "Abstract"/"Introduction" (by position, not reading
     # order: authors set in two columns would otherwise land after the left-column Abstract)
-    front_end = next((i for i, b in enumerate(blocks) if b["page"] == 0 and FRONT_END_RE.match(b.get("text", ""))), None)
+    front_end = None
+    for i, b in enumerate(blocks):
+        if b["page"] != 0:
+            continue
+        if FRONT_END_RE.match(b.get("text", "")):
+            front_end = i
+            break
+        # Interspeech: the centred "Abstract" heading comes out on the e-mail line's block
+        # ("…@ia.ac.cn Abstract"): the abstract starts right after it, not at "1. Introduction"
+        if ABSTRACT_TAIL_RE.search(b.get("text", "")) and i + 1 < len(blocks) and blocks[i + 1]["page"] == 0:
+            front_end = i + 1
+            break
     if front_end is not None:
         top = blocks[front_end]["rect"].y0
         above = [b for b in blocks[front_end + 1:]

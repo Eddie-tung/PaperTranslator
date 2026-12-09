@@ -30,6 +30,7 @@ import folders  # the side bar's folder view
 import storage  # size limit of data/ (least recently opened papers go first)
 import open_pdf  # LLM backend helpers (SSH tunnel to the lab server)
 import rules
+import summary  # 📋 摘要 (the paper-summary skill's template, one request a paper)
 import translator as tr
 import unread  # ☐ 讀完：未讀資料夾的論文歸類
 from pdf_parser import file_id, parse_pdf
@@ -51,6 +52,8 @@ DEFAULT_CONFIG = {
     "glossary": "",
     "temperature": 0.2,
     "auto_translate": True,  # translate the whole paper after opening (on-screen paragraphs first)
+    "auto_summary": True,  # 📋 摘要 made on a paper's first opening (one LLM request), before the translation
+    "summary_images": "auto",  # figures / tables go along as images: auto = for cloud services, not localhost
     "cjk_font": "noto-sans",  # reader font: noto-sans | noto-serif | wenkai | jhenghei
     "concurrency": 3,  # lab GPU; set 1 for a laptop IPEX-LLM Ollama (parallel requests corrupt its output)
     "batch_size": 1,  # paragraphs per LLM request; 10–20 for free cloud tiers that cap requests per day
@@ -59,7 +62,7 @@ DEFAULT_CONFIG = {
     "paper_dirs": [],  # folders shown in the side bar (資料夾); PDFs under them open with one click
     "daily_dir": "",  # folder of a daily paper recommender with history.json (header button 📬 每日推薦)
     "unread_dir": "",  # 未讀資料夾：裡面的論文顯示「☐ 讀完」，按了就依 .unread.json 歸類（unread.py）
-    "category_dirs": ["anti-spoofing/papers"],  # 讀完時可改選的類別（相對未讀資料夾的上一層）的子資料夾
+    "category_dirs": ["anti-spoofing/papers", "paper"],  # 讀完時可改選的類別資料夾（相對未讀資料夾的上一層），本身和子資料夾都列出
     "storage_limit_mb": 1024,  # data/ over this: remove least recently opened papers down to half (translations stay)
     # saved translation services (lab Ollama, Gemini, ...): name -> the PROFILE_KEYS values. The active one's
     # values are also kept at the top level, which is all the rest of the code reads
@@ -68,6 +71,7 @@ DEFAULT_CONFIG = {
 }
 PROFILE_KEYS = ("base_url", "lab_ssh", "lab_remote_port", "api_key", "model", "fallback_models", "concurrency",
                 "batch_size", "temperature", "extra_body", "timeout")
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 SERVER_MODE = bool(os.environ.get("PT_UDS"))  # one user's copy on a shared server (DEPLOY.md)
 if SERVER_MODE:
     # the server's own Ollama, shared by everyone; PT_LLM_URL when it listens elsewhere
@@ -206,31 +210,14 @@ def delete_profile(req: ProfileReq):
     return save_config(cfg)
 
 
-@app.get("/api/models")
-async def models():
-    cfg = load_config()
-    try:  # "測試連線" right after filling in the lab account: open the SSH tunnel first
-        if not SERVER_MODE:  # on a shared server the Ollama is the admin's: never start one per user
-            await asyncio.to_thread(open_pdf.ensure_ollama, cfg)
-    except Exception as e:
-        raise HTTPException(502, str(e))
-    try:
-        models = await tr.list_models(cfg)
-    except Exception as e:
-        raise HTTPException(502, f"無法連到 LLM 伺服器：{e}")
-    # the model menu: text models only (a cloud list also has speech, image, video, embedding ones)
-    models = [m for m in models if not NOT_TEXT_MODEL_RE.search(m)]
-    known = _model_status().get(_service_key(cfg), {})
-    return {"models": models, "status": {m: known[m] for m in models if m in known}}
-
-
+# Model menu: the service's text-out models (Gemini also lists speech, image, video, embedding ones) that
+# translated a test sentence with this key. Being listed proves nothing: Gemini lists models a new account
+# cannot use or has no free quota for. A new key is checked once (the settings dialog asks for it); the
+# results stay in data/model_status.json, {service key: {model: result}}, until "重新檢查".
 NOT_TEXT_MODEL_RE = re.compile(r"tts|image|audio|live|embed|veo|imagen|lyria|banana|aqa|robotics|computer-use"
-                               r"|whisper|dall-e|moderation|transcribe|realtime|search|rerank", re.I)
-
-# What each model did when tried (/api/models/check, /check_all), per service + account: a free tier
-# differs per model (Gemini: some are gone for new accounts, some have no free quota at all), and the
-# model list says nothing about either. data/model_status.json: {service key: {model: result}}
+                               r"|whisper|dall-e|moderation|transcribe|realtime|search|rerank|research|antigravity|genie", re.I)
 MODEL_STATUS = DATA / "model_status.json"
+_check_locks: dict[str, asyncio.Lock] = {}
 
 
 def _service_key(cfg: dict) -> str:
@@ -246,9 +233,93 @@ def _model_status() -> dict:
 
 
 def _save_model_status(cfg: dict, results: dict):
+    """This key's results replace the earlier ones: a model that is gone or fails now drops out."""
     allst = _model_status()
-    allst.setdefault(_service_key(cfg), {}).update(results)
-    MODEL_STATUS.write_text(json.dumps(allst, ensure_ascii=False, indent=1), encoding="utf-8")
+    allst[_service_key(cfg)] = results
+    tmp = MODEL_STATUS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(allst, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(MODEL_STATUS)
+
+
+def _usable(cfg: dict) -> dict:
+    known = _model_status().get(_service_key(cfg))
+    ok = {m: st for m, st in (known or {}).items() if st.get("ok")}
+    return {"models": sorted(ok, key=lambda m: ok[m].get("secs", 99)),
+            "secs": {m: st.get("secs") for m, st in ok.items()},
+            "checked": known is not None}
+
+
+def _with_model_efforts(cfg: dict) -> dict:
+    """The reasoning effort each model translated with when checked (a thinking model otherwise spends the
+    answer's tokens on thinking and stops mid-sentence)."""
+    known = _model_status().get(_service_key(cfg), {})
+    return {**cfg, "model_efforts": {m.removeprefix("models/"): st["effort"]
+                                     for m, st in known.items() if st.get("ok") and "effort" in st}}
+
+
+def _draft_cfg(settings: dict | None) -> dict:
+    """The saved settings, with the settings dialog's values not saved yet on top."""
+    cfg = load_config()
+    if settings:
+        cfg.update({k: v for k, v in settings.items() if k in PROFILE_KEYS})
+    return cfg
+
+
+async def _list_text_models(cfg: dict) -> list[str]:
+    try:
+        if not SERVER_MODE:  # "檢查" right after filling in the lab account: open the SSH tunnel first
+            await asyncio.to_thread(open_pdf.ensure_ollama, cfg)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    try:
+        listed = await tr.list_models(cfg)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code in (400, 401, 403):
+            raise HTTPException(502, "API Key 不對，或沒有權限（服務拒絕列出模型）")
+        raise HTTPException(502, f"無法取得模型清單：HTTP {e.response.status_code}")
+    except Exception as e:
+        raise HTTPException(502, f"無法取得模型清單：{e}")
+    return [m for m in listed if not NOT_TEXT_MODEL_RE.search(m)]
+
+
+class ModelsReq(BaseModel):
+    settings: dict | None = None
+
+
+@app.post("/api/models")
+async def models(req: ModelsReq):
+    """The menu without checking. A service without a key (Ollama): every text model it has, all usable."""
+    cfg = _draft_cfg(req.settings)
+    if not cfg.get("api_key"):
+        return {"models": await _list_text_models(cfg), "secs": {}, "checked": True}
+    return _usable(cfg)
+
+
+@app.post("/api/models/check")
+async def check_models(req: ModelsReq):
+    """Translate a sentence with every text model of the service, a few at a time (a free tier also caps
+    requests per minute); the menu then lists the ones that worked."""
+    cfg = _draft_cfg(req.settings)
+    if not cfg.get("api_key"):
+        return await models(req)
+    lock = _check_locks.setdefault(_service_key(cfg), asyncio.Lock())
+    async with lock:
+        todo = (await _list_text_models(cfg))[:60]
+        gate = asyncio.Semaphore(4)
+
+        async def one(m):
+            async with gate:
+                return m, await _try_model(cfg, m)
+        results = dict(await asyncio.gather(*(one(m) for m in todo)))
+        again = [m for m, r in results.items() if not r["ok"] and r["temp"]]  # 503 / timeout: once more
+        results.update(await asyncio.gather(*(one(m) for m in again)))
+        before = _model_status().get(_service_key(cfg), {})
+        for m in again:  # still busy now, but it worked before: keep it in the menu
+            if not results[m]["ok"] and results[m]["temp"] and before.get(m, {}).get("ok"):
+                results[m] = before[m]
+        _save_model_status(cfg, results)
+    errors = [r["error"] for r in results.values() if not r["ok"]]
+    return {**_usable(cfg), "tested": len(results), "errors": list(dict.fromkeys(errors))[:3]}
 
 
 def _why_not(err: str) -> tuple[str, bool]:
@@ -264,74 +335,51 @@ def _why_not(err: str) -> tuple[str, bool]:
     if re.search(r"HTTP 5\d\d", err):
         return "服務暫時過載（5xx），稍後再試", True
     if re.search(r"Timeout|timed out", err, re.I):
-        return "40 秒沒有回應，稍後再試", True
+        return "試翻逾時，稍後再試", True
     if re.search(r"HTTP 400", err):
         return "這個模型不接受一般的翻譯請求（400）", False
     return err[:200], True
 
 
-async def _try_model(cfg: dict, model: str, *, retry_thinking: bool = True) -> dict:
-    """Translate one short sentence with this model."""
-    run = {**cfg, "model": model, "fallback_models": "", "timeout": 40}  # this model's answer, no fallback
-    t0 = time.monotonic()
-    out = ""
+def _probe_efforts(cfg: dict, model: str) -> tuple[str | None, ...]:
+    """Lowest thinking first; a model that rejects a level (HTTP 400) or cuts the sentence off tries the next."""
+    if tr.has_native_thinking(cfg.get("extra_body")):
+        return (None,)  # a provider-native thinking config cannot be combined with reasoning_effort
+    if cfg["base_url"].rstrip("/") == GEMINI_URL or re.search(r"gpt-oss|gpt-5|deepseek-r1|thinking", model, re.I):
+        return ("none", "minimal", "low", None)
+    return (None, "none", "minimal", "low")
+
+
+async def _try_model(cfg: dict, model: str) -> dict:
+    """Accept a complete test translation and retain the effort that actually worked."""
+    name = model.removeprefix("models/")
+    effort = None
     try:
-        async for piece in tr.stream_translation(run, "The model is trained on speech data.", "paragraph", ""):
-            out += piece
+        efforts = _probe_efforts(cfg, name)
+        async with asyncio.timeout(60):
+            for effort in efforts:
+                run = {**cfg, "model": model, "fallback_models": "", "timeout": 30,
+                       "model_efforts": {name: effort}}
+                started = time.monotonic()
+                try:
+                    out = "".join([piece async for piece in tr.stream_translation(
+                        run, "The model is trained on speech data.", "paragraph", probe=True)])
+                except RuntimeError as e:
+                    # a level this model does not take (Gemini just says "invalid argument"): the next one
+                    if effort and effort != efforts[-1] and re.search(r"HTTP 400", str(e)):
+                        continue
+                    raise
+                if re.search(r"[。.!！？?]\s*$", out.strip()):
+                    return {"ok": True, "effort": effort, "secs": round(time.monotonic() - started, 1),
+                            "sample": tr.postprocess(run, out, "", "paragraph")[:60], "at": int(time.time())}
     except Exception as e:
         err = re.sub(r"\s+", " ", str(e) or type(e).__name__)
+        if cfg.get("api_key"):
+            err = err.replace(cfg["api_key"], "[redacted]")
         why, temp = _why_not(err)
-        return {"ok": False, "temp": temp, "error": why, "detail": err[:300], "at": int(time.time())}
-    secs = round(time.monotonic() - t0, 1)
-    # a thinking model spends the translation's token budget on thinking: nothing, or a cut-off sentence
-    # (gemini-3.5-flash: "該模型使用語音") — every paragraph would come back cut off like this
-    if not re.search(r"[。.!！？?]\s*$", out.strip()):
-        cut = "沒有輸出譯文" if not out.strip() else f"譯文被截斷（「{out.strip()[:20]}」）"
-        extra = cfg.get("extra_body") or ""
-        if retry_thinking and "reasoning_effort" not in str(extra):
-            base = json.loads(extra) if isinstance(extra, str) and extra.strip() else (extra or {})
-            # "none" turns thinking off where it can be (Gemini); some only go down to "low" (Groq gpt-oss)
-            for effort in ("none", "low"):
-                again = await _try_model({**cfg, "extra_body": {**base, "reasoning_effort": effort}}, model,
-                                         retry_thinking=False)
-                if again["ok"]:
-                    return {"ok": False, "temp": False, "at": int(time.time()), "fix": {"reasoning_effort": effort},
-                            "error": f"{cut}：會先思考的模型。額外請求參數填 {{\"reasoning_effort\": \"{effort}\"}} 就能用"
-                                     f"（試過：{again['secs']} 秒）"}
-        return {"ok": False, "temp": False, "at": int(time.time()),
-                "error": f"{cut}：會先思考的模型，關不掉思考，不適合翻譯"}
-    return {"ok": True, "secs": secs, "sample": tr.postprocess(run, out, "", "paragraph")[:60], "at": int(time.time())}
-
-
-class ModelCheck(BaseModel):
-    model: str
-
-
-@app.post("/api/models/check")
-async def check_model(req: ModelCheck):
-    """One model: being listed proves nothing (Gemini lists models this account may no longer use)."""
-    cfg = load_config()
-    r = await _try_model(cfg, req.model)
-    _save_model_status(cfg, {req.model: r})
-    return r
-
-
-class ModelsCheck(BaseModel):
-    models: list[str]
-
-
-@app.post("/api/models/check_all")
-async def check_models(req: ModelsCheck):
-    """Every model of the menu, a few at a time (a free tier also caps requests per minute)."""
-    cfg = load_config()
-    gate = asyncio.Semaphore(4)
-
-    async def one(m):
-        async with gate:
-            return m, await _try_model(cfg, m)
-    results = dict(await asyncio.gather(*(one(m) for m in dict.fromkeys(req.models[:60]))))
-    _save_model_status(cfg, results)
-    return {"status": results}
+        return {"ok": False, "effort": effort, "temp": temp, "error": why,
+                "detail": err[:300], "at": int(time.time())}
+    return {"ok": False, "effort": effort, "temp": False, "error": "試翻未產生完整譯文", "at": int(time.time())}
 
 
 # ---------------------------------------------------------------- documents
@@ -915,7 +963,7 @@ async def translate(req: TrReq):
 
 def paper_cfg(meta: dict) -> dict:
     """The settings plus this paper's own terms (translator.paper_terms), which the prompt lists."""
-    cfg = load_config()
+    cfg = _with_model_efforts(load_config())
     return {**cfg, "paper_terms": tr.paper_terms(meta["blocks"], meta.get("title", ""), cfg.get("glossary", ""))}
 
 
@@ -999,6 +1047,63 @@ async def translate_batch(req: BatchReq):
         for i in sorted(set(single)):
             async for ev in translate_one(req.doc_id, meta, meta["blocks"][i], cfg, force=True):
                 yield {"id": i, **ev}
+
+    return _sse_stream(gen())
+
+
+# ---------------------------------------------------------------- 📋 摘要
+# One request with the whole paper (summary.py). Shown above the paper: enough to decide whether it is worth
+# reading at all. A <pdf>.summary.md that Claude wrote with the paper-summary skill is shown instead.
+
+
+@app.get("/api/docs/{doc_id}/summary")
+def get_summary(doc_id: str):
+    get_doc(doc_id)
+    return summary.load(_doc_dir(doc_id), folders.paths_by_id().get(doc_id), load_config()) or {"text": None}
+
+
+class SumReq(BaseModel):
+    force: bool = False  # ↻ 重新摘要: replaces a summary this app made (never one from the skill)
+
+
+@app.post("/api/docs/{doc_id}/summary")
+async def make_summary(doc_id: str, req: SumReq):
+    """Events: {"t": piece}... then {"done": True, **summary} or {"error"}."""
+    meta = get_doc(doc_id)
+    d, pdf = _doc_dir(doc_id), folders.paths_by_id().get(doc_id)
+
+    async def gen():
+        cfg = _with_model_efforts(load_config())
+        have = summary.load(d, pdf, cfg)
+        if have and (not req.force or have["source"] == "skill"):
+            yield {"done": True, **have}
+            return
+        msgs, cut = summary.build_messages(cfg, meta, d)
+        # Gemini's stream sometimes just ends mid-answer (no finish_reason, no error): asked again, twice
+        out = ""
+        for attempt in range(3):
+            if attempt:
+                print(f"[summary] {doc_id}: 回答中途斷掉（{len(out)} 字），重試第 {attempt} 次", flush=True)
+                yield {"reset": True}
+            out, status = "", {}
+            try:
+                async with llm_slot():  # (asked for before the translation: it is first in line)
+                    async for piece in tr.stream_chat(cfg, msgs, 4000, status):
+                        out += piece
+                        yield {"t": piece}
+            except Exception as e:
+                yield {"error": f"{type(e).__name__}: {e}"}
+                return
+            if status.get("finish"):  # stop, or length (4000 tokens: what came is kept)
+                break
+        else:
+            yield {"error": "模型的回答一直中途斷掉，請稍後按 ↻ 再試一次"}
+            return
+        text = summary.clean(cfg, out)
+        if len(text) < 80 or "##" not in text:
+            yield {"error": "模型沒有照格式回答，請按 ↻ 再試一次"}
+            return
+        yield {"done": True, **summary.save(d, pdf, cfg, text, cfg["model"], cut)}
 
     return _sse_stream(gen())
 

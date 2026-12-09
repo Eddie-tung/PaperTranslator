@@ -130,7 +130,14 @@ def migrate(old_meta: dict, new_meta: dict, cfg: dict, cache, key_text, should_t
         if cache.get_many([nk]) or cache.get_many([nl], table="latest"):
             stats["already"] += 1
             continue
-        ob = by_sig.get(_sig(nb) or "")
+        s = _sig(nb) or ""
+        ob = by_sig.get(s)
+        # the parser now gives a drop cap back to its paragraph ("S the basic" -> "AS the basic"): the old
+        # translation already reads the whole word. Only without formulas, whose places would shift by one
+        cap = ob is None and s[:1].isupper() and by_sig.get(s[1:])
+        if cap and (TOKEN_RE.search(cap.get("mtext") or "") or TOKEN_RE.search(nb.get("mtext") or "")):
+            cap = None
+        ob = ob or cap or None
         if ob is None:
             stats["no_old"] += 1
             continue
@@ -139,7 +146,7 @@ def migrate(old_meta: dict, new_meta: dict, cfg: dict, cache, key_text, should_t
         if not old_tr:
             stats["no_old"] += 1
             continue
-        new_tr = rewrite(ob, nb, old_tr)
+        new_tr = old_tr if cap else rewrite(ob, nb, old_tr)
         if new_tr is None:
             stats["failed"] += 1
             continue

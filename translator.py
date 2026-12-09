@@ -229,9 +229,6 @@ def missing_names(src: str, out: str) -> list[str]:
     return [n for n in names_in(src) if not kept(n)]
 
 
-URL_RE = re.compile(r"(?:https?://|www\.)\S+|\S+@\S+\.\w+")  # (no \b: in "⁵https://…" the note mark is \w)
-
-
 def looks_broken(cfg: dict, src: str, out: str) -> str | None:
     """Detect degenerate model output (e.g. 'вернуверну…' / 'ارز ارز …') so it is not cached."""
     if not out:
@@ -244,16 +241,12 @@ def looks_broken(cfg: dict, src: str, out: str) -> str | None:
     if len(plain) > 80 and len(TOKEN_RE.sub("", out)) < 0.15 * len(plain):
         return "輸出過短（翻譯被截斷）"
     lang = cfg.get("target_lang", "")
-    if any(k in lang for k in ("中文", "Chinese", "繁", "简")):  # (any length: "2. Point-Based Measurement")
-        cjk = sum("一" <= c <= "鿿" for c in out)
-        foreign = sum("Ѐ" <= c <= "ۿ" for c in out)  # Cyrillic / Arabic garbage
-        # left in English: no Chinese at all though the source has ordinary words, or hardly any in a long
-        # passage. Not a ratio for short text: a term-heavy heading is rightly mostly English ("2.3. 從
-        # point-based 到 range-based 測量": 13% CJK) and a footnote that is a URL has nothing to translate
-        # (words, not names: "Measurement" counts, "AASIST" does not — a title left as "Range-Based Equal
-        # Error Rate for Spoof Localization" is untranslated, "3. AASIST" has nothing to translate)
-        words = re.findall(r"\b[A-Za-z][a-z]{2,}\b", URL_RE.sub("", TOKEN_RE.sub("", src)))
-        if (cjk == 0 and len(words) >= 2) or (cjk < len(out) * 0.05 and len(src) > 150) or foreign > 5:
+    if any(k in lang for k in ("中文", "Chinese", "繁", "简")):
+        # Cyrillic / Arabic garbage ("可以被 формулирует 爲"). No check on how much stays in English: text
+        # that needs no translation (code, a list of names, a table-like passage) is rightly handed back
+        # mostly or wholly in English, and failing it left those blocks with no translation at all
+        foreign = sum("Ѐ" <= c <= "ۿ" for c in out)
+        if foreign > 5:
             return "輸出不是中文（模型錯亂）"
     over = overused_terms(cfg, src, out)
     if over:
@@ -554,8 +547,8 @@ def max_tokens_for(text: str) -> int:
 
 
 async def stream_translation(cfg: dict, text: str, kind: str = "paragraph", title: str = "",
-                             ocr: bool = False) -> AsyncIterator[str]:
-    async for piece in stream_chat(cfg, build_messages(cfg, text, kind, title, ocr), max_tokens_for(text)):
+                             ocr: bool = False, *, probe: bool = False) -> AsyncIterator[str]:
+    async for piece in stream_chat(cfg, build_messages(cfg, text, kind, title, ocr), max_tokens_for(text), probe=probe):
         yield piece
 
 
@@ -685,9 +678,25 @@ async def stream_batch(cfg: dict, texts: list[str], title: str, *, ocr: bool,
         yield item
 
 
-async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> AsyncIterator[str]:
+def has_native_thinking(extra: str | dict | None) -> bool:
+    """Recognize Gemini's explicit thinking configuration inside OpenAI request extensions."""
+    if isinstance(extra, str):
+        extra = json.loads(extra) if extra.strip() else {}
+    if not isinstance(extra, dict):
+        return False
+    extensions = extra.get("extra_body", extra)
+    google = extensions.get("google") if isinstance(extensions, dict) else None
+    return isinstance(google, dict) and ("thinking_config" in google or "thinkingConfig" in google)
+
+
+async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int,
+                      status: dict | None = None, *, probe: bool = False) -> AsyncIterator[str]:
+    """status (optional) gets "finish": the finish_reason of the answer, None when the stream just ended —
+    Gemini's sometimes stops mid-answer without one (and without an error)."""
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
-    headers = {"Authorization": f"Bearer {cfg['api_key']}"} if cfg.get("api_key") else {}
+    api_key = cfg.get("api_key") or ""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    quota_scope = (url, hashlib.sha256(api_key.encode("utf-8")).digest())
     body = {
         "model": cfg["model"],
         "messages": messages,
@@ -699,24 +708,38 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
     if isinstance(extra, str):
         extra = json.loads(extra) if extra.strip() else {}
     body.update(extra)
+    efforts = cfg.get("model_efforts", {})
+    if has_native_thinking(extra):
+        body.pop("reasoning_effort", None)
+        efforts = {}
 
     tf = ThinkFilter()
     timeout = httpx.Timeout(connect=10, read=float(cfg.get("timeout", 180)), write=30, pool=30)
-    models = [m for m in model_chain(cfg) if not _is_exhausted(url, m)]
+    chain = model_chain(cfg)
+    models = chain if probe else [m for m in chain if not _is_exhausted(quota_scope, m)]
     if not models:
-        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(cfg)}")
+        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(quota_scope, chain)}")
     for model in models:  # (until a response is 200: nothing has been yielded yet, so a retry is invisible)
-        body["model"] = model
+        request_body = {**body, "model": model}
+        effort_key = model.removeprefix("models/")
+        if effort_key in efforts:
+            effort = efforts[effort_key]
+            if effort is None:
+                request_body.pop("reasoning_effort", None)
+            else:
+                request_body["reasoning_effort"] = effort
         waited = 0.0
         while True:
-            r = await _http().send(_http().build_request("POST", url, json=body, headers=headers,
+            r = await _http().send(_http().build_request("POST", url, json=request_body, headers=headers,
                                                          timeout=timeout), stream=True)
             if r.status_code == 200:
                 break
             msg = (await r.aread()).decode("utf-8", "replace")
             await r.aclose()
+            if probe:
+                raise RuntimeError(f"LLM HTTP {r.status_code}: {msg[:500]}")
             if _daily_used_up(r, msg):
-                _mark_exhausted(url, model, msg)
+                _mark_exhausted(quota_scope, model, msg)
                 break
             wait = _retry_wait(r, msg, waited)
             if wait is None:
@@ -726,7 +749,7 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
         if r.status_code == 200:
             break
     else:  # every model of the chain is used up for today
-        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(cfg)}")
+        raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(quota_scope, chain)}")
     try:
         async for line in r.aiter_lines():
             if not line.startswith("data:"):
@@ -735,9 +758,12 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int) -> Async
             if data == "[DONE]":
                 break
             try:
-                delta = json.loads(data)["choices"][0].get("delta", {})
+                choice = json.loads(data)["choices"][0]
+                delta = choice.get("delta", {})
             except (json.JSONDecodeError, KeyError, IndexError):
                 continue
+            if status is not None and choice.get("finish_reason"):
+                status["finish"] = choice["finish_reason"]
             piece = delta.get("content") or ""  # ignore reasoning_content / reasoning fields
             if piece:
                 out = tf.feed(piece)
@@ -793,7 +819,7 @@ def _retry_wait(r: httpx.Response, msg: str, waited: float) -> float | None:
 # cfg["fallback_models"] at once, and the used-up model is skipped until its quota is back.
 DAILY_RE = re.compile(r"per\s*day|PerDay|\(RPD\)|\(TPD\)", re.I)
 PACIFIC = -8 * 3600  # Gemini's daily quotas reset at midnight Pacific time (an hour later in summer: harmless)
-_exhausted: dict[tuple[str, str], float] = {}  # (base url, model) -> time its quota is back
+_exhausted: dict[tuple[str, bytes, str], float] = {}  # (endpoint, key digest, model) -> quota reset time
 
 
 def model_chain(cfg: dict) -> list[str]:
@@ -810,27 +836,26 @@ def _daily_used_up(r: httpx.Response, msg: str) -> bool:
     return r.status_code == 429 and bool(DAILY_RE.search(msg) or re.search(r"limit:\s*0\b", msg))
 
 
-def _is_exhausted(url: str, model: str) -> bool:
-    return _exhausted.get((url, model), 0.0) > time.time()
+def _is_exhausted(scope: tuple[str, bytes], model: str) -> bool:
+    return _exhausted.get((*scope, model), 0.0) > time.time()
 
 
-def _mark_exhausted(url: str, model: str, msg: str) -> None:
+def _mark_exhausted(scope: tuple[str, bytes], model: str, msg: str) -> None:
     now = time.time()
     until = (now + PACIFIC) // 86400 * 86400 + 86400 - PACIFIC  # next midnight, Pacific time
     m = RETRY_IN_RE.search(msg)  # Groq's daily token budget is a rolling one: "try again in 7m12s"
     if m and not re.search(r"PerDay", msg):
         sec = float(m.group(2)) / (1000 if m.group(3).lower() == "ms" else 1) + 60 * int(m.group(1) or 0)
         until = min(until, now + sec + 5)
-    if not _is_exhausted(url, model):
+    if not _is_exhausted(scope, model):
         print(f"[quota] {model}: 今天的額度用完了，改用下一個備援模型（{time.strftime('%H:%M', time.localtime(until))} 恢復）",
               flush=True)
-    _exhausted[(url, model)] = until
+    _exhausted[(*scope, model)] = until
 
 
-def _all_used_up_msg(cfg: dict) -> str:
-    url = cfg["base_url"].rstrip("/") + "/chat/completions"
-    back = min(_exhausted.get((url, m), 0.0) for m in model_chain(cfg))
-    return (f"{'、'.join(model_chain(cfg))} 今天的額度都用完了，{time.strftime('%H:%M', time.localtime(back))} 恢復；"
+def _all_used_up_msg(scope: tuple[str, bytes], models: list[str]) -> str:
+    back = min(_exhausted.get((*scope, model), 0.0) for model in models)
+    return (f"{'、'.join(models)} 今天的額度都用完了，{time.strftime('%H:%M', time.localtime(back))} 恢復；"
             f"在設定加備援模型，或換一個服務")
 
 

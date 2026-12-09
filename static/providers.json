@@ -1,12 +1,12 @@
 {
-  "_comment": "Translation services in the ⚙ 服務商 menu. Any OpenAI-compatible endpoint works; the model menu always asks the service itself (/models), so new models show up on their own. free: what the free tier is like (December 2026; limits change: ⚙ 檢查全部 tries each model). Add a service here to put it in the menu.",
+  "_comment": "Translation services in the settings menu. The model menu lists the service's text models that translated a test sentence with the key (app.py /api/models/check).",
   "providers": [
     {"id": "ollama-lab", "name": "實驗室 Ollama（SSH）", "base_url": "http://localhost:11435/v1", "ssh": true,
      "free": "免費：實驗室伺服器的 GPU。填伺服器 SSH 帳號，程式會自己開通道", "key_url": ""},
     {"id": "ollama-local", "name": "本機 Ollama", "base_url": "http://localhost:11434/v1",
      "free": "免費：這台電腦上的 Ollama（ollama.com 下載）", "key_url": ""},
     {"id": "gemini", "name": "Google Gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-     "free": "有免費額度，但各模型不同（有些新帳號不能用、有些沒有免費額度）：選好後按「檢查全部」", "key_url": "https://aistudio.google.com/apikey"},
+     "free": "有免費額度，但各模型不同：貼上 Key 後會自動檢查哪些模型能用", "key_url": "https://aistudio.google.com/apikey"},
     {"id": "groq", "name": "Groq", "base_url": "https://api.groq.com/openai/v1",
      "free": "有免費額度：開源模型（Llama、Qwen 等），速度快；有每分鐘、每日請求數上限", "key_url": "https://console.groq.com/keys"},
     {"id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
