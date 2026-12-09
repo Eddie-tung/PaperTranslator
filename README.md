@@ -14,6 +14,13 @@
 
 ## 本機安裝
 
+先取得程式（或在 GitHub 頁面按 Code → Download ZIP）：
+
+```bash
+git clone https://github.com/Eddie-tung/PaperTranslator.git
+cd PaperTranslator
+```
+
 | 系統 | 開啟 |
 |---|---|
 | Windows | 雙擊 `run.bat`（第一次會建立 `.venv` 並安裝套件），瀏覽器會開 http://127.0.0.1:8765 |

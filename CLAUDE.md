@@ -34,7 +34,7 @@ Then, in this order, checking each step before the next:
 
 1. **Ollama** — if missing, it needs sudo: tell the user the exact commands from DEPLOY.md §1 and let
    the server's admin run them. Do not run sudo commands yourself.
-2. **Shared code** (on the server, as the user, no sudo): `git clone <repo> <dir>` then `<dir>/deploy/install.sh`.
+2. **Shared code** (on the server, as the user, no sudo): `git clone https://github.com/Eddie-tung/PaperTranslator.git <dir>` then `<dir>/deploy/install.sh`.
    The model file `models/*.onnx` is in the repo (77 MB). Success = it prints 安裝完成 and lists Ollama models.
 3. **Per user, on the server**: `<dir>/deploy/ptctl start` must print `SOCKET=/home/<user>/.paper_translator/app.sock`.
    Check isolation: `stat -c '%a' ~/.paper_translator ~/.paper_translator/app.sock` → `700` and `600`.

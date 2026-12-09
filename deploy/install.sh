@@ -2,7 +2,7 @@
 # Install the shared code of Paper Translator on a Linux server — once, by whoever maintains it.
 # No sudo: install into a directory you own that the other users can read (e.g. a shared disk).
 #
-#   git clone <this repo> /path/shared/paper_translator
+#   git clone https://github.com/Eddie-tung/PaperTranslator.git /path/shared/paper_translator
 #   /path/shared/paper_translator/deploy/install.sh
 #
 # Afterwards every user runs  /path/shared/paper_translator/deploy/ptctl start  as themselves

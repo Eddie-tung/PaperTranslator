@@ -43,7 +43,7 @@ Environment="OLLAMA_NUM_PARALLEL=4"
 裝在你有寫入權、其他人可以讀的地方，例如共用硬碟：
 
 ```bash
-git clone <這個 repo 的網址> /path/shared/paper_translator
+git clone https://github.com/Eddie-tung/PaperTranslator.git /path/shared/paper_translator
 /path/shared/paper_translator/deploy/install.sh
 ```
 
@@ -85,7 +85,7 @@ ssh yourname@server echo ok      # 不問密碼就印出 ok 才算成功
 ### 3.3 筆電：取得程式、設定連線
 
 ```bash
-git clone <這個 repo 的網址> paper_translator
+git clone https://github.com/Eddie-tung/PaperTranslator.git paper_translator
 cd paper_translator/client
 cp config.example.json config.json
 ```
