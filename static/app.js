@@ -524,6 +524,7 @@ function closeDoc() {
   $("#paper").hidden = true; $("#welcome").hidden = false; $("#pdfLink").hidden = true; $("#exportMenu").hidden = true;
   $("#readBtn").hidden = true;
   $("#summaryBtn").hidden = true;
+  $("#podcastBtn").hidden = true;
   closeSummaryView();
   $("#redoAllBtn").hidden = true;
   $("#reparseBtn").hidden = true;
@@ -682,6 +683,8 @@ async function openDoc(id) {
   $("#pdfLink").href = `/api/docs/${id}/pdf`; $("#pdfLink").hidden = false;
   $("#exportMenu").hidden = false;
   $("#summaryBtn").hidden = false;
+  $("#podcastBtn").hidden = false;
+  if (!$("#podPanel").hidden && podId !== id && $("#podAudio").paused) openPodcast();  // follows the paper unless playing
   $("#redoAllBtn").hidden = false;
   $("#reparseBtn").hidden = false;
   refreshUnread(id);
@@ -940,6 +943,146 @@ async function makeSummary(d, force) {
     if (summaryCtrl === ctrl) summaryCtrl = null;
   }
 }
+
+// ------------------------------------------------------------------ 🎧 講解
+// The whole paper as the author's own spoken explanation (podcast.py, one LLM request), read into an mp3 by
+// Gemini TTS (edge-tts when that fails) on the server. The panel stays beside the paper; the line being read is marked (audio.offsets), and a
+// click on a line plays from there. The daily paper push makes these the night before for Discord.
+let pod = null;          // {docId, lines, audio, ...} of the paper the panel shows
+let podCtrl = null;
+let podId = null;        // the paper the panel belongs to (it keeps playing when another one opens)
+
+function podShow(state = {}) {
+  const P = $("#podPanel"), au = $("#podAudio");
+  const { loading = "", error = "", text = "" } = state;
+  const act = P.querySelector(".pod-act"), st = P.querySelector(".pod-status");
+  const list = P.querySelector(".pod-lines"), meta = P.querySelector(".pod-meta");
+  act.replaceChildren();
+  st.textContent = error ? "失敗：" + error : loading;
+  st.classList.toggle("err", !!error);
+  const btn = (label, title, fn) => {
+    const b = h("button", "btn ghost", label);
+    b.type = "button"; b.title = title; b.onclick = fn; act.append(b);
+  };
+  if (text) {  // the script still being written
+    list.replaceChildren(h("li", "pod-draft", text));
+    list.scrollTop = list.scrollHeight;
+  } else if (pod && pod.lines) {
+    list.replaceChildren(...pod.lines.map((ln, i) => {
+      const li = h("li");
+      const t = pod.audio ? pod.audio.offsets[i] || 0 : null;
+      li.append(h("b", null, t == null ? "" : `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`),
+        h("span", null, ln.text));
+      li.onclick = () => podSeek(i);
+      return li;
+    }));
+  } else if (!loading) list.replaceChildren(h("li", "muted", "還沒有講解稿。"));
+  const a = pod && pod.audio;
+  au.hidden = !a;
+  if (a && au.dataset.url !== a.url) { au.src = a.url; au.dataset.url = a.url; }
+  if (!a) { au.removeAttribute("src"); delete au.dataset.url; }
+  meta.textContent = pod && pod.lines ? ` ${pod.model || ""}${a ? " · " + Math.round(a.seconds / 60) + " 分鐘" : ""}${pod.cut ? " · 論文太長，後段未讀" : ""}` : "";
+  if (pod && pod.outdated && !loading && !error) {  // made in an older style (two hosts / the author)
+    st.textContent = "這是舊版講稿（雙人對談或作者自述），按 ↻ 改寫成教授上課的版本";
+  }
+  if (loading) return;
+  if (!pod || !pod.lines) btn("產生講解稿", "用目前的翻譯模型把整篇寫成講解稿（1 個請求）", () => podMake(false));
+  else {
+    if (!a) btn("🔊 產生語音", "念成 mp3（⚙ 設定裡選語音）", podAudio);
+    else {
+      const dl = h("a", "btn ghost", "⬇ mp3");
+      dl.href = a.url + "&download=1"; dl.title = "下載音檔"; act.append(dl);
+    }
+    btn("↻", "重寫講解稿（用目前的模型）", () => podMake(true));
+  }
+}
+
+async function openPodcast() {
+  if (!doc) return;
+  const d = doc;
+  $("#podPanel").hidden = false;
+  if (pod && pod.docId === d.id) { podShow(); return; }
+  if (podCtrl) podCtrl.abort();
+  $("#podAudio").pause();
+  pod = null; podId = d.id;
+  podShow({ loading: "讀取中…" });
+  try {
+    const p = await api(`/api/docs/${d.id}/podcast`);
+    if (podId !== d.id) return;
+    pod = p.lines ? { ...p, docId: d.id } : null;
+    podShow();
+  } catch (e) { podShow({ error: e.message }); }
+}
+
+function closePodcast() {
+  if (podCtrl) podCtrl.abort();
+  $("#podAudio").pause();
+  $("#podPanel").hidden = true;
+}
+
+async function podStream(url, body, onEvent) {
+  if (podCtrl) podCtrl.abort();
+  const ctrl = podCtrl = new AbortController();
+  try {
+    const r = await fetch(url, { method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    for await (const ev of sseEvents(r)) if (onEvent(ev) === false) return;
+    throw new Error("伺服器沒有回傳結果");
+  } catch (e) {
+    if (e.name !== "AbortError") podShow({ error: e.message });
+  } finally {
+    if (podCtrl === ctrl) podCtrl = null;
+  }
+}
+
+async function podMake(force) {
+  const id = podId;
+  if (!id) return;
+  let text = "";
+  $("#podAudio").pause();
+  podShow({ loading: "寫講解稿中…（整篇一個請求，約 1–3 分鐘）", text: " " });
+  await podStream(`/api/docs/${id}/podcast`, { force }, (ev) => {
+    if (podId !== id) return false;
+    if (ev.reset) text = "";
+    else if (ev.t) { text += ev.t; podShow({ loading: `寫講解稿中…（${text.length} 字）`, text }); }
+    else if (ev.error) { podShow({ error: ev.error }); return false; }
+    else if (ev.done) { pod = { ...ev, docId: id }; podShow(); podAudio(); return false; }
+  });
+}
+
+async function podAudio() {
+  const id = podId;
+  if (!id || !pod || !pod.lines) return;
+  podShow({ loading: "語音合成中…" });
+  await podStream(`/api/docs/${id}/podcast/audio`, {}, (ev) => {
+    if (podId !== id) return false;
+    if (ev.progress) podShow({ loading: `語音合成中… ${ev.progress} / ${ev.total}` });
+    else if (ev.error) { podShow({ error: ev.error }); return false; }
+    else if (ev.done) { pod = { ...ev, docId: id }; podShow(); return false; }
+  });
+}
+
+function podSeek(i) {
+  const a = pod && pod.audio, au = $("#podAudio");
+  if (!a) return;
+  au.currentTime = a.offsets[i] || 0;
+  au.play();
+}
+
+$("#podAudio").addEventListener("timeupdate", () => {
+  const a = pod && pod.audio;
+  if (!a) return;
+  const t = $("#podAudio").currentTime;
+  let i = 0;
+  while (i + 1 < a.offsets.length && a.offsets[i + 1] <= t) i++;
+  const list = $("#podPanel .pod-lines");
+  const cur = list.querySelector("li.now");
+  if (cur === list.children[i]) return;
+  if (cur) cur.classList.remove("now");
+  const li = list.children[i];
+  if (li) { li.classList.add("now"); li.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+});
 
 // 📋 摘要 in the bar: in 原版面 / 對照 (the PDF covers the reader) the card itself moves into a dialog and
 // back when it closes, so a summary still being written keeps streaming into it; otherwise it scrolls up
@@ -1839,6 +1982,8 @@ $("#rescanBtn").onclick = () => refreshLibrary();
 $("#readBtn").onclick = readClicked;
 $("#summaryBtn").onclick = openSummary;
 $("#sumClose").onclick = closeSummaryView;
+$("#podcastBtn").onclick = openPodcast;
+$("#podClose").onclick = closePodcast;
 $("#sumView").addEventListener("close", closeSummaryView);
 $("#redoAllBtn").onclick = retranslateDoc;
 $("#reparseBtn").onclick = reparseDoc;
@@ -1963,7 +2108,7 @@ addEventListener("scroll", () => {
 // ------------------------------------------------------------------ ⋯ overflow
 // when the bar is wider than the window, buttons move into the ⋯ menu instead of falling off the right
 // edge. Listed in the order they give way (least used first); moving the element keeps its handlers.
-const OVERFLOW = ["#urlForm", "#redoAllBtn", "#reparseBtn","#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#readBtn"];
+const OVERFLOW = ["#urlForm", "#redoAllBtn", "#reparseBtn","#themeBtn", "#profileMenu", "#connMenu", "#pdfLink", "#settingsBtn", "#exportMenu", "#dailyMenu", "#summaryBtn", "#podcastBtn", "#readBtn"];
 const homes = new Map();  // element -> comment marking its place in the bar
 const barWatch = new MutationObserver(() => queueFit());
 function fitBar() {

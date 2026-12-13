@@ -8,6 +8,7 @@ opencc-python-reimplemented>=0.1.7
 
 onnxruntime>=1.17
 numpy
+edge-tts>=6.1  # 🎧 講解: Microsoft online neural voices (podcast.py)
 
 # Layout detection runs the ONNX export of DocLayout-YOLO: models/doclayout_yolo_docstructbench_imgsz1024.onnx
 # (no PyTorch needed). To re-export it from the original weights (huggingface: juliozhao/DocLayout-YOLO-DocStructBench):

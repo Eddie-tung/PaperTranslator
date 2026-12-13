@@ -719,7 +719,18 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int,
     models = chain if probe else [m for m in chain if not _is_exhausted(quota_scope, m)]
     if not models:
         raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(quota_scope, chain)}")
-    for model in models:  # (until a response is 200: nothing has been yielded yet, so a retry is invisible)
+    # A per-minute limit (429) or an overloaded model (503) sends the request on to the next model at once
+    # instead of waiting: translations made through an API are the ones wanted now (the daily push is
+    # translated beforehand). The model is then passed over for the rest of this paper (cfg["doc_key"]);
+    # the next paper starts again from the first one. The last model left waits as before.
+    doc_key = cfg.get("doc_key") or ""
+    skip_key = (*quota_scope, doc_key)
+    skip = _minute_skip.get(skip_key, (0.0, set())) if doc_key and not probe else (0.0, set())
+    skipped = skip[1] if time.time() - skip[0] < MINUTE_SKIP_S else set()
+    order = [m for m in models if m not in skipped] or models
+
+    async def open_with(model: str, can_jump: bool):
+        """The 200 response, "daily" (the model's day is used up) or "jump" (go on to the next one)."""
         request_body = {**body, "model": model}
         effort_key = model.removeprefix("models/")
         if effort_key in efforts:
@@ -733,22 +744,43 @@ async def stream_chat(cfg: dict, messages: list[dict], max_tokens: int,
             r = await _http().send(_http().build_request("POST", url, json=request_body, headers=headers,
                                                          timeout=timeout), stream=True)
             if r.status_code == 200:
-                break
+                return r
             msg = (await r.aread()).decode("utf-8", "replace")
             await r.aclose()
             if probe:
                 raise RuntimeError(f"LLM HTTP {r.status_code}: {msg[:500]}")
             if _daily_used_up(r, msg):
                 _mark_exhausted(quota_scope, model, msg)
-                break
+                return "daily"
             wait = _retry_wait(r, msg, waited)
+            if wait is None and can_jump and r.status_code == 429 and _rate_limit_hint(msg):
+                print(f"[quota] {model}: 這次請求超過它每分鐘的 token 上限，改用下一個備援模型", flush=True)
+                return "jump"  # bigger than this model's per-minute budget: another model may take it
             if wait is None:
                 raise RuntimeError(f"LLM HTTP {r.status_code}: {_rate_limit_hint(msg) or msg[:500]}")
+            if can_jump and r.status_code in (429, 503):
+                print(f"[quota] {model}: {'每分鐘上限' if r.status_code == 429 else '過載'}，"
+                      f"這篇改用下一個備援模型", flush=True)
+                return "jump"
             await asyncio.sleep(wait)
             waited += wait
-        if r.status_code == 200:
+
+    r, jumped = None, []
+    for i, model in enumerate(order):  # (until a response is 200: nothing has been yielded yet, so a retry is invisible)
+        res = await open_with(model, can_jump=not probe and i < len(order) - 1)
+        if res == "jump":
+            jumped.append(model)
+            if doc_key:
+                _minute_skip[skip_key] = (time.time(), skipped | set(jumped))
+            continue
+        if res != "daily":
+            r = res
             break
-    else:  # every model of the chain is used up for today
+    if r is None and jumped:  # the models after it were used up for today: wait for the first one after all
+        res = await open_with(jumped[0], can_jump=False)
+        if res != "daily":
+            r = res
+    if r is None:  # every model of the chain is used up for today
         raise RuntimeError(f"LLM HTTP 429: {_all_used_up_msg(quota_scope, chain)}")
     try:
         async for line in r.aiter_lines():
@@ -820,6 +852,9 @@ def _retry_wait(r: httpx.Response, msg: str, waited: float) -> float | None:
 DAILY_RE = re.compile(r"per\s*day|PerDay|\(RPD\)|\(TPD\)", re.I)
 PACIFIC = -8 * 3600  # Gemini's daily quotas reset at midnight Pacific time (an hour later in summer: harmless)
 _exhausted: dict[tuple[str, bytes, str], float] = {}  # (endpoint, key digest, model) -> quota reset time
+# (endpoint, key digest, paper) -> (when, models that hit a per-minute limit on this paper): passed over for it
+_minute_skip: dict[tuple[str, bytes, str], tuple[float, set[str]]] = {}
+MINUTE_SKIP_S = 15 * 60  # the same paper opened again later starts from the first model again
 
 
 def model_chain(cfg: dict) -> list[str]:

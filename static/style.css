@@ -388,3 +388,28 @@ html.pdf-mode #main { visibility: hidden; }
 #summaryCard .sum-act { margin-left: auto; display: flex; gap: 6px; }
 #summaryCard .sum-act button { font-size: 12.5px; padding: 2px 8px; }
 @keyframes blink { 50% { opacity: 0; } }
+
+/* 🎧 講解 panel: beside the paper while it plays */
+#podPanel { position: fixed; right: 16px; bottom: 16px; z-index: 40; width: min(420px, calc(100vw - 32px));
+  max-height: min(70vh, 640px); display: flex; flex-direction: column; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 28px rgba(0,0,0,.18); }
+#podPanel[hidden] { display: none; }
+#podPanel .pod-head > b { white-space: nowrap; }
+#podPanel .pod-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px 6px 14px; }
+#podPanel .pod-head .spacer { flex: 1; }
+#podPanel .pod-meta { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#podPanel .pod-act { display: flex; gap: 4px; }
+#podPanel audio { width: calc(100% - 20px); margin: 0 10px 4px; height: 36px; }
+#podPanel .pod-status { font-size: 12.5px; padding: 0 14px; min-height: 0; }
+#podPanel .pod-status:empty { display: none; }
+#podPanel .pod-status.err { color: var(--err); }
+#podPanel .pod-lines { list-style: none; margin: 4px 0 0; padding: 0 10px 10px; overflow-y: auto; flex: 1;
+  font-size: 14px; line-height: 1.6; }
+#podPanel .pod-lines li { display: flex; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+#podPanel .pod-lines li:hover { background: rgba(127,127,127,.1); }
+#podPanel .pod-lines li > b { flex: none; width: 2.6em; font-size: 11.5px; font-weight: 400; color: var(--muted);
+  padding-top: .25em; font-variant-numeric: tabular-nums; }
+#podPanel .pod-lines li.now { background: rgba(59,125,216,.16); }
+#podPanel .pod-lines li.pod-draft { white-space: pre-wrap; cursor: default; display: block; color: var(--muted); }
+#settings .pod-set { border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px 2px; margin: 10px 0; }
+#settings .pod-set legend { font-size: 13px; padding: 0 4px; }

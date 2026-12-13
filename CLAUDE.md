@@ -58,6 +58,7 @@ commit `data/`, `client/config.json` or anything with a user's papers / keys.
 | `pdf_parser.py` | PDF → blocks (paragraphs, headings, figures, equations; inline formulas as `⟦n⟧` tokens) |
 | `layout.py` | DocLayout-YOLO (ONNX) for figure / table / equation extents |
 | `translator.py` | LLM calls, prompt, SQLite translation cache |
+| `podcast.py` | 🎧 講解: a professor's spoken lecture on the paper (one LLM request) + Gemini TTS (edge-tts fallback) mp3 (`data/docs/<id>/podcast.*`) |
 | `tr_migrate.py` | keeps translations when a re-parse cuts inline formulas differently |
 | `rules.py` | which blocks get translated; `SHADED_BOX_AS_IMAGE` |
 | `export_pdf.py` | the four PDF exports |
