@@ -29,6 +29,7 @@ import edits  # the reader's own crop fixes (✂)
 import folders  # the side bar's folder view
 import storage  # size limit of data/ (least recently opened papers go first)
 import open_pdf  # LLM backend helpers (SSH tunnel to the lab server)
+import podcast  # 🎧 講解 (a spoken script of the whole paper, read by edge-tts into an mp3)
 import rules
 import summary  # 📋 摘要 (the paper-summary skill's template, one request a paper)
 import translator as tr
@@ -54,6 +55,11 @@ DEFAULT_CONFIG = {
     "auto_translate": True,  # translate the whole paper after opening (on-screen paragraphs first)
     "auto_summary": True,  # 📋 摘要 made on a paper's first opening (one LLM request), before the translation
     "summary_images": "auto",  # figures / tables go along as images: auto = for cloud services, not localhost
+    "tts_engine": "gemini",  # 🎧 講解: gemini (Gemini TTS, falls back to edge-tts) | edge
+    "tts_model": "gemini-3.8-flash-tts",
+    "tts_gemini_voice": "Charon",  # podcast.GEMINI_VOICES
+    "tts_voice": "zh-CN-YunxiNeural",  # edge-tts voice (podcast.EDGE_VOICES)
+    "tts_rate": 1.0,  # edge-tts speaking speed, 0.5–2
     "cjk_font": "noto-sans",  # reader font: noto-sans | noto-serif | wenkai | jhenghei
     "concurrency": 3,  # lab GPU; set 1 for a laptop IPEX-LLM Ollama (parallel requests corrupt its output)
     "batch_size": 1,  # paragraphs per LLM request; 10–20 for free cloud tiers that cap requests per day
@@ -958,13 +964,15 @@ async def translate(req: TrReq):
     meta = get_doc(req.doc_id)
     if not 0 <= req.block_id < len(meta["blocks"]):
         raise HTTPException(404, "no such block")
-    return _sse_stream(translate_one(req.doc_id, meta, meta["blocks"][req.block_id], paper_cfg(meta), req.force))
+    return _sse_stream(translate_one(req.doc_id, meta, meta["blocks"][req.block_id], paper_cfg(meta, req.doc_id), req.force))
 
 
-def paper_cfg(meta: dict) -> dict:
-    """The settings plus this paper's own terms (translator.paper_terms), which the prompt lists."""
+def paper_cfg(meta: dict, doc_id: str = "") -> dict:
+    """The settings plus this paper's own terms (translator.paper_terms), which the prompt lists. doc_key: the
+    paper, for which a model that hit a per-minute limit is passed over (translator.stream_chat)."""
     cfg = _with_model_efforts(load_config())
-    return {**cfg, "paper_terms": tr.paper_terms(meta["blocks"], meta.get("title", ""), cfg.get("glossary", ""))}
+    return {**cfg, "doc_key": doc_id,
+            "paper_terms": tr.paper_terms(meta["blocks"], meta.get("title", ""), cfg.get("glossary", ""))}
 
 
 class BatchReq(BaseModel):
@@ -980,7 +988,7 @@ async def translate_batch(req: BatchReq):
     or broken, go through translate_one afterwards — one request each, as before."""
     meta = get_doc(req.doc_id)
     ids = [i for i in dict.fromkeys(req.block_ids) if 0 <= i < len(meta["blocks"])]
-    cfg = paper_cfg(meta)
+    cfg = paper_cfg(meta, req.doc_id)
     force = set(req.force)
     ocr = bool(meta.get("scanned"))
 
@@ -1056,6 +1064,32 @@ async def translate_batch(req: BatchReq):
 # reading at all. A <pdf>.summary.md that Claude wrote with the paper-summary skill is shown instead.
 
 
+async def _stream_llm_retry(cfg: dict, msgs: list[dict], max_tokens: int, out: dict, tag: str):
+    """One whole-paper request (📋 摘要, 🎧 講解) streamed as {"t"} events; out["text"] = the answer.
+    Gemini's stream sometimes just ends mid-answer (no finish_reason, no error): asked again, twice
+    ({"reset"} first). Ends with an {"error"} event when it fails."""
+    text = ""
+    for attempt in range(3):
+        if attempt:
+            print(f"[{tag}] 回答中途斷掉（{len(text)} 字），重試第 {attempt} 次", flush=True)
+            yield {"reset": True}
+        text, status = "", {}
+        try:
+            async with llm_slot():  # (asked for before the translation: it is first in line)
+                async for piece in tr.stream_chat(cfg, msgs, max_tokens, status):
+                    text += piece
+                    yield {"t": piece}
+        except Exception as e:
+            yield {"error": f"{type(e).__name__}: {e}"}
+            return
+        if status.get("finish"):  # stop, or length (max_tokens: what came is kept)
+            break
+    else:
+        yield {"error": "模型的回答一直中途斷掉，請稍後按 ↻ 再試一次"}
+        return
+    out["text"] = text
+
+
 @app.get("/api/docs/{doc_id}/summary")
 def get_summary(doc_id: str):
     get_doc(doc_id)
@@ -1079,33 +1113,125 @@ async def make_summary(doc_id: str, req: SumReq):
             yield {"done": True, **have}
             return
         msgs, cut = summary.build_messages(cfg, meta, d)
-        # Gemini's stream sometimes just ends mid-answer (no finish_reason, no error): asked again, twice
-        out = ""
-        for attempt in range(3):
-            if attempt:
-                print(f"[summary] {doc_id}: 回答中途斷掉（{len(out)} 字），重試第 {attempt} 次", flush=True)
-                yield {"reset": True}
-            out, status = "", {}
-            try:
-                async with llm_slot():  # (asked for before the translation: it is first in line)
-                    async for piece in tr.stream_chat(cfg, msgs, 4000, status):
-                        out += piece
-                        yield {"t": piece}
-            except Exception as e:
-                yield {"error": f"{type(e).__name__}: {e}"}
+        out = {}
+        async for ev in _stream_llm_retry(cfg, msgs, 4000, out, f"summary {doc_id}"):
+            yield ev
+            if "error" in ev:
                 return
-            if status.get("finish"):  # stop, or length (4000 tokens: what came is kept)
-                break
-        else:
-            yield {"error": "模型的回答一直中途斷掉，請稍後按 ↻ 再試一次"}
-            return
-        text = summary.clean(cfg, out)
+        text = summary.clean(cfg, out["text"])
         if len(text) < 80 or "##" not in text:
             yield {"error": "模型沒有照格式回答，請按 ↻ 再試一次"}
             return
         yield {"done": True, **summary.save(d, pdf, cfg, text, cfg["model"], cut)}
 
     return _sse_stream(gen())
+
+
+# ---------------------------------------------------------------- 🎧 講解
+# The whole paper as a professor's spoken lecture (podcast.py, one LLM request), read into an mp3 by Gemini TTS
+# (edge-tts when that fails).
+# The daily paper push makes one the night before and attaches the mp3 to the paper's Discord message.
+_podcast_locks: dict[str, asyncio.Lock] = {}
+
+
+def _podcast_view(doc_id: str, d: dict | None) -> dict:
+    if not d:
+        return {"lines": None}
+    if d.get("audio"):
+        d = {**d, "audio": {**d["audio"], "url": f"/api/docs/{doc_id}/podcast.mp3?v={int(d['at'])}"}}
+    return {**d, "outdated": d.get("version") != podcast.PROMPT_VERSION}  # an older style (two hosts, the author)
+
+
+@app.get("/api/docs/{doc_id}/podcast")
+def get_podcast(doc_id: str):
+    return _podcast_view(doc_id, podcast.load(_doc_dir(doc_id)))
+
+
+@app.post("/api/docs/{doc_id}/podcast")
+async def make_podcast(doc_id: str, req: SumReq):
+    """The script. Events: {"t"}... then {"done": True, **podcast} or {"error"}. force = write it again."""
+    meta = get_doc(doc_id)
+    d = _doc_dir(doc_id)
+
+    async def gen():
+        cfg = _with_model_efforts(load_config())
+        have = podcast.load(d)
+        if have and have.get("lines") and have.get("version") == podcast.PROMPT_VERSION and not req.force:
+            yield {"done": True, **_podcast_view(doc_id, have)}
+            return
+        msgs, cut = podcast.build_messages(cfg, meta, d)
+        out = {}
+        async for ev in _stream_llm_retry(cfg, msgs, 8000, out, f"podcast {doc_id}"):
+            yield ev
+            if "error" in ev:
+                return
+        lines = podcast.parse(cfg, out["text"])
+        if len(lines) < 8:
+            yield {"error": "模型沒有照格式寫講解稿，請按 ↻ 再試一次"}
+            return
+        yield {"done": True, **_podcast_view(doc_id, podcast.save(d, lines, cfg["model"], cut))}
+
+    return _sse_stream(gen())
+
+
+@app.post("/api/docs/{doc_id}/podcast/audio")
+async def make_podcast_audio(doc_id: str):
+    """The mp3 of the script, with the voices / speed in the settings. Events: {"progress", "total"}...
+    then {"done": True, **podcast} (audio.url, audio.offsets) or {"error"}."""
+    d = _doc_dir(doc_id)
+
+    async def gen():
+        # one synthesis a paper at a time (the reader and the daily push may ask together). The lock is held
+        # by the task, not this stream: a closed page does not leave a half-written mp3 to a second one
+        lock = _podcast_locks.setdefault(doc_id, asyncio.Lock())
+        q: asyncio.Queue = asyncio.Queue()
+
+        async def progress(i, n):
+            q.put_nowait({"progress": i, "total": n})
+
+        await lock.acquire()
+        early, task = None, None
+        try:
+            cfg = load_config()
+            have = podcast.load(d)
+            if not have or not have.get("lines"):
+                early = {"error": "還沒有講解稿"}
+            elif podcast.audio_matches(have, cfg):
+                early = {"done": True, **_podcast_view(doc_id, have)}
+            else:
+                task = asyncio.create_task(podcast.synth_mp3(d, have, cfg, progress))
+                task.add_done_callback(lambda _t: lock.release())
+        finally:
+            if task is None:
+                lock.release()
+        if early:
+            yield early
+            return
+        while not task.done() or not q.empty():
+            try:
+                yield await asyncio.wait_for(q.get(), 0.5)
+            except asyncio.TimeoutError:
+                pass
+        try:
+            res = task.result()
+        except Exception as e:
+            yield {"error": f"語音合成失敗：{type(e).__name__}: {e}"}
+            return
+        yield {"done": True, **_podcast_view(doc_id, res)}
+
+    return _sse_stream(gen())
+
+
+@app.get("/api/docs/{doc_id}/podcast.mp3")
+def podcast_mp3(doc_id: str, download: bool = False):
+    d = _doc_dir(doc_id)
+    f = d / "podcast.mp3"
+    if not f.exists():
+        raise HTTPException(404, "還沒有講解音檔")
+    title = re.sub(r'[\\/:*?"<>|\s]+', " ", get_doc(doc_id).get("title") or "paper").strip()[:80] or "paper"
+    name = f"{title}_講解.mp3"
+    return FileResponse(f, media_type="audio/mpeg", headers={
+        "Content-Disposition": f"{'attachment' if download else 'inline'}; filename*=UTF-8''{quote(name)}"})
 
 
 # ---------------------------------------------------------------- one reader tab

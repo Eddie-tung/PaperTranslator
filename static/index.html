@@ -34,6 +34,7 @@
     <div class="menu-list daily-list" id="dailyList"></div>
   </details>
   <button id="summaryBtn" class="btn" title="論文摘要：先看這篇值不值得讀" hidden>📋<span class="lbl"> 摘要</span></button>
+  <button id="podcastBtn" class="btn" title="講解：像教授上課一樣講解整篇論文，念成 mp3（可下載）" hidden>🎧<span class="lbl"> 講解</span></button>
   <button id="readBtn" class="btn" title="讀完，搬到它該放的資料夾" hidden>☐<span class="lbl"> 讀完</span></button>
   <a id="pdfLink" class="btn ghost" target="_blank" hidden>原始 PDF</a>
   <details id="exportMenu" class="menu" hidden>
@@ -125,6 +126,16 @@
   <div id="sumSlot"></div>
 </dialog>
 
+<!-- 🎧 講解: stays open beside the paper while it plays -->
+<div id="podPanel" hidden>
+  <div class="pod-head"><b>🎧 講解</b><span class="pod-meta muted"></span><span class="spacer"></span>
+    <span class="pod-act"></span>
+    <button type="button" class="btn ghost" id="podClose" title="關閉（音檔會停）">✕</button></div>
+  <audio id="podAudio" controls preload="none" hidden></audio>
+  <div class="pod-status muted"></div>
+  <ol class="pod-lines"></ol>
+</div>
+
 <dialog id="srcView" class="src-view">
   <div class="src-head"><b>原文截圖</b><span id="srcWhere" class="muted"></span><span class="spacer"></span>
     <button type="button" class="btn ghost" id="srcClose" title="關閉（Esc）">✕</button></div>
@@ -162,7 +173,7 @@
       <span class="row"><select id="modelSel" title="這把 Key 試翻成功的模型（最快的在最上面）"></select><button type="button" id="testBtn" class="btn" title="每個模型再試翻一句，更新能用的清單">重新檢查</button></span>
       <input name="model" placeholder="模型名稱" autocomplete="off" hidden>
       <small id="testMsg"></small></label>
-    <label>備援模型 <small>選填，逗號分隔。上面的模型今天的免費額度用完時，依序改用這些（同一個服務、同一把 key），額度恢復後自動換回</small>
+    <label>備援模型 <small>選填，逗號分隔。上面的模型今天的額度用完、或撞到每分鐘上限時，依序改用這些（同一個服務、同一把 key）；每分鐘上限只影響這篇論文，下一篇又從第一個開始</small>
       <input name="fallback_models" placeholder="models/gemini-3.1-flash-lite" autocomplete="off"></label>
     <label>目標語言 <input name="target_lang" required></label>
     <label>論文領域 <small>選填，例如 speech anti-spoofing、computer vision</small><input name="field"></label>
@@ -177,6 +188,15 @@
       </select></label>
     <label class="check"><input type="checkbox" name="auto_translate"> 開啟論文後自動翻譯全文 <small>畫面上的段落優先，其餘依序在背景翻譯</small></label>
     <label class="check"><input type="checkbox" name="auto_summary"> 開啟論文時自動產生 📋 摘要 <small>每篇只用 1 個請求；摘要好了才開始背景翻譯全文，看完覺得不用讀可以按「暫停」省額度</small></label>
+    <fieldset class="pod-set"><legend>🎧 講解（教授上課口吻講解整篇論文，念成 mp3）</legend>
+      <div class="grid2">
+        <label>語音 <small>Gemini TTS 較自然，用 Gemini 設定檔的 key；額度用完依序改用較舊的 Gemini TTS，全部不行才用 edge-tts</small>
+          <select name="tts_engine"><option value="gemini">Gemini TTS</option><option value="edge">edge-tts（Microsoft，文字會送到 Microsoft）</option></select></label>
+        <label>Gemini 聲音 <select name="tts_gemini_voice"><option value="Charon">Charon（男・沉穩，預設）</option><option value="Orus">Orus（男・堅定）</option><option value="Puck">Puck（男・輕快）</option><option value="Fenrir">Fenrir（男・有活力）</option><option value="Kore">Kore（女・堅定）</option><option value="Aoede">Aoede（女・輕鬆）</option><option value="Leda">Leda（女・年輕）</option><option value="Zephyr">Zephyr（女・明亮）</option></select></label>
+        <label>edge-tts 聲音 <select name="tts_voice"><option value="zh-CN-YunxiNeural">云希（中國・男）</option><option value="zh-CN-YunyangNeural">云扬（中國・男，新聞）</option><option value="zh-TW-HsiaoChenNeural">曉臻（台灣・女）</option><option value="zh-TW-HsiaoYuNeural">曉雨（台灣・女）</option><option value="zh-TW-YunJheNeural">雲哲（台灣・男，常合成失敗）</option><option value="zh-CN-XiaoxiaoNeural">晓晓（中國・女）</option></select></label>
+        <label>edge-tts 語速 <small>1 = 正常</small><input name="tts_rate" type="number" step="0.05" min="0.5" max="2"></label>
+      </div>
+    </fieldset>
     <div class="grid2">
       <label>同時翻譯段落數 <input name="concurrency" type="number" min="1" max="16"></label>
       <label>Temperature <input name="temperature" type="number" step="0.1" min="0" max="2"></label>
